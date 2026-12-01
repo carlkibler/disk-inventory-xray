@@ -442,7 +442,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
                     if error == UInt32(EDEADLK) { metrics.skippedCloudDirectories += 1 } else { metrics.failures += 1 }
                     continue
                 }
-                let device = next(dev_t.self)
+                var device = next(dev_t.self)
                 let isDirectory = next(fsobj_type_t.self) == VDIR.rawValue
                 let modified = has(ATTR_CMN_MODTIME) ? next(timespec.self) : timespec()
                 var hasBundleBit = false
@@ -452,7 +452,15 @@ final class UsageDirectoryCursor: @unchecked Sendable {
                     field += 32
                 }
                 let isDataless = has(ATTR_CMN_FLAGS) && next(UInt32.self) & UInt32(SF_DATALESS) != 0
-                let inode = next(UInt64.self)
+                var inode = next(UInt64.self)
+                // Top-level folders such as /Users are firmlinks into the Data volume. A bulk
+                // listing of / reports the system volume's stub, so ask for the identity that
+                // opening the folder will find.
+                var target = stat()
+                if isDirectory && openedPath == "/" && fstatat(descriptor, name, &target, AT_SYMLINK_NOFOLLOW) == 0 {
+                    device = target.st_dev
+                    inode = UInt64(target.st_ino)
+                }
 
                 if restrictToVolume && !allowedVolumeDevices.contains(device) {
                     metrics.skippedVolumeEntries += 1

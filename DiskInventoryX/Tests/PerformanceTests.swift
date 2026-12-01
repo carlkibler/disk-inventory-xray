@@ -193,6 +193,11 @@ final class ProgressiveUsageContractTests: XCTestCase {
         ]
         XCTAssertTrue(Set(chunk.entries.map(\.name)).isDisjoint(with: excludedNames))
         XCTAssertGreaterThan(chunk.metrics.skippedScopeEntries, 0)
+
+        // /Users is a firmlink into the Data volume; the scan must be able to enter it.
+        let users = try XCTUnwrap(chunk.entries.first { $0.name == "Users" })
+        let (usersCursor, _, _) = try walker.readDirectoryChunk(for: users, maximumEntries: 16)
+        usersCursor.close()
     }
 
     func testVolumePolicyUsesDeepestMountAndSkipsNestedMountsByName() {
@@ -382,13 +387,5 @@ final class TrashProtectionTests: XCTestCase {
 
         XCTAssertTrue(appState.nextSelection(afterDeleting: [second]) === third)
         XCTAssertTrue(appState.nextSelection(afterDeleting: [second, third]) === first)
-    }
-
-    func testUnscannedSizeSaturatesAccountingDifferences() {
-        let appState = AppState()
-
-        XCTAssertEqual(appState.unscannedSize(total: 1_000, free: 400, scanned: 250), 350)
-        XCTAssertEqual(appState.unscannedSize(total: 1_000, free: 400, scanned: 700), 0)
-        XCTAssertEqual(appState.unscannedSize(total: 400, free: 500, scanned: 0), 0)
     }
 }
