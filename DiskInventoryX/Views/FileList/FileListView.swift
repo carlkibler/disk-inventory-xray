@@ -681,10 +681,6 @@ extension FileNode {
         switch type {
         case .regular:
             return nil
-        case .unscannedSpace:
-            return "Space in use that the scan could not attribute to a folder: folders macOS did not allow Disk Inventory X-Ray to read, local Time Machine snapshots, and the Recovery volume. With Full Disk Access, protected folders appear in the results."
-        case .otherSpace:
-            return "Space in use outside the files a scan can see, such as local snapshots and filesystem bookkeeping."
         case .summary, .incompleteSummary:
             return "Smaller items in this folder, combined into one row."
         }

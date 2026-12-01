@@ -34,7 +34,6 @@ struct GeneralSettingsTab: View {
     @AppStorage("showPackageContents") private var showPackageContents = false
     @AppStorage("ignoreCreatorCodes") private var ignoreCreatorCodes = true
     @AppStorage("showFreeSpace") private var showFreeSpace = true
-    @AppStorage("showOtherSpace") private var showOtherSpace = true
     @AppStorage("scanDiagnosticsEnabled") private var scanDiagnosticsEnabled = false
 
     var body: some View {
@@ -60,9 +59,6 @@ struct GeneralSettingsTab: View {
             Section("Volume Display") {
                 Toggle("Show free space", isOn: $showFreeSpace)
                     .help("Show the volume's free space in the sidebar summary")
-
-                Toggle("Show other space", isOn: $showOtherSpace)
-                    .help("Display space used by other files on the volume")
             }
         }
         .formStyle(.grouped)

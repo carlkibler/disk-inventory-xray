@@ -45,7 +45,6 @@ class AppState: ObservableObject {
     @AppStorage("showPackageContents") var showPackageContents = false
     @AppStorage("ignoreCreatorCodes") var ignoreCreatorCodes = true
     @AppStorage("showFreeSpace") var showFreeSpace = true
-    @AppStorage("showOtherSpace") var showOtherSpace = true
     @AppStorage("scanDiagnosticsEnabled") var scanDiagnosticsEnabled = false
 
     // MARK: - Private
@@ -150,7 +149,7 @@ class AppState: ObservableObject {
         guard activeScanToken == token else { return }
         isScanning = false
         applyDeferredMeasurements()
-        updateVolumeSpaceItems()
+        updateVolumeFreeSpace()
         calculateStatistics(for: rootNode)
         treeGeneration += 1
         startRequestedInspection()
@@ -176,7 +175,7 @@ class AppState: ObservableObject {
             node.isSizeIncomplete = true
             node.wasMeasurementStopped = true
         }
-        updateVolumeSpaceItems()
+        updateVolumeFreeSpace()
         calculateStatistics(for: rootNode)
         treeGeneration += 1
         Task {
@@ -227,7 +226,7 @@ class AppState: ObservableObject {
             self.inspectionScanner = nil
             self.isInspecting = false
             self.calculateStatistics(for: self.rootNode)
-            self.updateVolumeSpaceItems()
+            self.updateVolumeFreeSpace()
             self.treeGeneration += 1
             self.startRequestedInspection()
         }
@@ -551,7 +550,7 @@ class AppState: ObservableObject {
                 selectedNode = nextSelection
                 selectedNodes = nextSelection.map { [$0] } ?? []
                 calculateStatistics(for: rootNode)
-                updateVolumeSpaceItems()
+                updateVolumeFreeSpace()
                 treeGeneration += 1
             }
             isMovingItemsToTrash = false
@@ -644,11 +643,6 @@ class AppState: ObservableObject {
         colorAssigner.color(for: kindName)
     }
 
-    func unscannedSize(total: UInt64, free: UInt64, scanned: UInt64) -> UInt64 {
-        let used = total > free ? total - free : 0
-        return used > scanned ? used - scanned : 0
-    }
-
     // MARK: - Private Methods
 
     /// Walks the tree on the main actor. Background sizing also writes on the main actor,
@@ -682,63 +676,14 @@ class AppState: ObservableObject {
         }.sorted { $0.totalSize > $1.totalSize }
     }
 
-    /// Records free space and rebuilds the Other Space row from the current scanned total. Safe to
-    /// call repeatedly as background sizes land.
-    private func updateVolumeSpaceItems() {
-        guard let root = rootNode, let url = scannedVolumeURL else { return }
-
-        root.children.removeAll { [.otherSpace, .unscannedSpace].contains($0.type) }
-        defer { root.children.sort { $0.size > $1.size } }
-
+    /// Records the scanned volume's free space for the sidebar when the scan starts at a volume root.
+    private func updateVolumeFreeSpace() {
         volumeFreeSpace = nil
-
-        do {
-            // Only add volume space items when scanning a volume root
-            let resourceValues = try url.resourceValues(forKeys: [
-                .volumeTotalCapacityKey,
-                .volumeAvailableCapacityKey,
-                .isVolumeKey
-            ])
-
-            // Check if this is actually a volume root (like / or /Volumes/SomeDisk)
-            let isVolumeRoot = resourceValues.isVolume ?? false
-            let parentPath = url.deletingLastPathComponent().path
-            let isVolumeMountPoint = parentPath == "/Volumes" || url.path == "/"
-
-            guard isVolumeRoot || isVolumeMountPoint else {
-                return // Not a volume root, don't add space items
-            }
-
-            guard let totalCapacity = resourceValues.volumeTotalCapacity,
-                  let availableCapacity = resourceValues.volumeAvailableCapacity else {
-                return
-            }
-
-            let scannedSize = root.size
-            let totalSize = UInt64(totalCapacity)
-            let freeSize = UInt64(availableCapacity)
-            let otherSize = unscannedSize(total: totalSize, free: freeSize, scanned: scannedSize)
-
-            if showOtherSpace && scanUsesAllocatedSize && otherSize > 0 {
-                let scanIsIncomplete = root.isSizeIncomplete
-                    || root.containsNode { $0.type == .incompleteSummary || $0.isScanExcluded }
-                let otherItem = FileNode(
-                    url: url.appendingPathComponent(scanIsIncomplete ? "<Not Scanned>" : "<Other Space>"),
-                    name: scanIsIncomplete ? "Not Scanned (protected folders, snapshots)" : "Other Space",
-                    isDirectory: false,
-                    isPackage: false,
-                    size: otherSize,
-                    type: scanIsIncomplete ? .unscannedSpace : .otherSpace
-                )
-                otherItem.parent = root
-                root.children.append(otherItem)
-            }
-
-            volumeFreeSpace = freeSize
-
-        } catch {
-            // Ignore volume info errors
-        }
+        guard let url = scannedVolumeURL,
+              let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .isVolumeKey]),
+              values.isVolume == true || url.path == "/" || url.deletingLastPathComponent().path == "/Volumes",
+              let available = values.volumeAvailableCapacity else { return }
+        volumeFreeSpace = UInt64(available)
     }
 }
 

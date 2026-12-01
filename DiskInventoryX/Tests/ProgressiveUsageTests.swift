@@ -490,15 +490,15 @@ final class ProgressiveUsageTests: XCTestCase {
     func testFileListSortsByTheChosenColumnAndKeepsCombinedRowLast() {
         let small = FileNode(url: URL(fileURLWithPath: "/t/beta.txt"), size: 10)
         let large = FileNode(url: URL(fileURLWithPath: "/t/Alpha"), isDirectory: true, size: 30)
-        let free = FileNode(url: URL(fileURLWithPath: "/t/<Other Space>"), name: "Other Space", size: 20, type: .otherSpace)
+        let middle = FileNode(url: URL(fileURLWithPath: "/t/gamma.txt"), size: 20)
         let combined = FileNode(url: URL(fileURLWithPath: "/t/<Other items>"), name: "Other items (4)", size: 99, type: .summary)
-        let nodes = [combined, small, free, large]
+        let nodes = [combined, small, middle, large]
 
         XCTAssertEqual(FileOutlineView.sorted(nodes, by: .size, ascending: false).map(\.name),
-                       ["Alpha", "Other Space", "beta.txt", "Other items (4)"])
+                       ["Alpha", "gamma.txt", "beta.txt", "Other items (4)"])
         XCTAssertEqual(FileOutlineView.sorted(nodes, by: .name, ascending: true).map(\.name),
-                       ["Alpha", "beta.txt", "Other Space", "Other items (4)"])
+                       ["Alpha", "beta.txt", "gamma.txt", "Other items (4)"])
         XCTAssertEqual(FileOutlineView.sorted(nodes, by: .name, ascending: false).map(\.name),
-                       ["beta.txt", "Alpha", "Other Space", "Other items (4)"])
+                       ["gamma.txt", "beta.txt", "Alpha", "Other items (4)"])
     }
 }
