@@ -24,12 +24,12 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                Text("File Types")
+                Text("File Types in Results")
             }
 
             if let root = appState.rootNode {
                 Section("Summary") {
-                    LabeledContent("Total Size") {
+                    LabeledContent(root.isSizePending || root.isSizeIncomplete ? "Measured Size" : "Total Size") {
                         Text(FileSizeFormatter.string(from: root.size))
                             .monospacedDigit()
                     }
@@ -40,7 +40,7 @@ struct SidebarView: View {
                     }
 
                     let totalFiles = appState.kindStatistics.reduce(0) { $0 + $1.count }
-                    LabeledContent("Files") {
+                    LabeledContent("Files in Results") {
                         Text("\(totalFiles)")
                             .monospacedDigit()
                     }

@@ -30,8 +30,13 @@ class FileNode: Identifiable {
     let type: FileNodeType
     /// True when the folder's size is known but its contents were deliberately not retained.
     var isSummarized = false
-    /// True while a summarized folder is still waiting for its background size.
+    /// The displayed size includes only the entries measured so far.
     var isSizePending = false
+    var isSizeIncomplete = false
+    var isScanExcluded = false
+    var canInspectContents = false
+    var hasLoadedContents = false
+    var measuredEntry: UsageEntry?
 
     weak var parent: FileNode?
     var children: [FileNode] = []

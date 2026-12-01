@@ -6,12 +6,13 @@
 import XCTest
 @testable import DiskInventoryX
 
-final class FileScannerTests: XCTestCase {
+@MainActor
+final class ProgressiveUsageContractTests: XCTestCase {
     private var temporaryDirectory: URL!
 
     override func setUpWithError() throws {
         temporaryDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DiskInventoryXTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ProgressiveUsageContractTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
     }
 
@@ -21,449 +22,122 @@ final class FileScannerTests: XCTestCase {
         }
     }
 
-    func testScanBuildsNestedTreeWithLogicalSizes() async throws {
-        let nested = temporaryDirectory.appendingPathComponent("nested", isDirectory: true)
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        try Data(repeating: 0x01, count: 17).write(to: nested.appendingPathComponent("small.txt"))
-        try Data(repeating: 0x02, count: 31).write(to: nested.appendingPathComponent("large.bin"))
-
-        let scanner = FileScanner()
-        let root = try await scanner.scan(
+    func testHiddenFilesAreIncludedInRowsAndSizes() async throws {
+        let hiddenFile = temporaryDirectory.appendingPathComponent(".hidden-data")
+        try Data(repeating: 1, count: 23).write(to: hiddenFile)
+        let scanner = ProgressiveUsageScan(
             url: temporaryDirectory,
-            showPackageContents: false,
             usePhysicalSize: false,
-            progress: { _, _, _ in }
-        )
-
-        let nestedNode = try XCTUnwrap(root.children.first { $0.name == "nested" })
-        XCTAssertEqual(nestedNode.size, 48)
-        XCTAssertEqual(nestedNode.children.map(\.name).sorted(), ["large.bin", "small.txt"])
-        XCTAssertEqual(root.size, 48)
-    }
-
-    func testScanDoesNotDescendIntoPackagesOrSymlinks() async throws {
-        let package = temporaryDirectory.appendingPathComponent("sample.bundle", isDirectory: true)
-        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
-        try Data("package child".utf8).write(to: package.appendingPathComponent("inside.txt"))
-
-        let target = temporaryDirectory.appendingPathComponent("target", isDirectory: true)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        try Data("symlink child".utf8).write(to: target.appendingPathComponent("inside.txt"))
-        let symlink = temporaryDirectory.appendingPathComponent("linked")
-        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
-
-        let scanner = FileScanner()
-        let root = try await scanner.scan(
-            url: temporaryDirectory,
             showPackageContents: false,
-            usePhysicalSize: false,
-            progress: { _, _, _ in }
+            diagnosticsEnabled: false
         )
-
-        let packageNode = try XCTUnwrap(root.children.first { $0.name == "sample.bundle" })
-        XCTAssertTrue(packageNode.isPackage)
-        XCTAssertTrue(packageNode.children.isEmpty)
-        XCTAssertGreaterThanOrEqual(packageNode.size, 13)
-
-        let linkNode = try XCTUnwrap(root.children.first { $0.name == "linked" })
-        XCTAssertTrue(linkNode.children.isEmpty)
-    }
-
-    func testKnownHighCardinalityTreeUsesFastAggregateSize() async throws {
-        let dependencyTree = temporaryDirectory.appendingPathComponent("node_modules/pkg", isDirectory: true)
-        try FileManager.default.createDirectory(at: dependencyTree, withIntermediateDirectories: true)
-        try Data(repeating: 0x03, count: 4_096).write(to: dependencyTree.appendingPathComponent("index.js"))
-
-        var filesReported = 0
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            progress: { _, files, _ in filesReported = files }
-        )
-
-        let dependencies = try XCTUnwrap(root.children.first { $0.name == "node_modules" })
-        XCTAssertGreaterThanOrEqual(dependencies.size, 4_096)
-        XCTAssertTrue(dependencies.children.isEmpty)
-        XCTAssertTrue(dependencies.isSummarized)
-        XCTAssertFalse(dependencies.isSizePending)
-        XCTAssertEqual(dependencies.kindName, "Summarized Folder")
-        XCTAssertEqual(root.size, dependencies.size)
-        XCTAssertEqual(filesReported, 0)
-    }
-
-    func testAggregateSizingStopsAtTheScanLimit() async throws {
-        let dependencyTree = temporaryDirectory.appendingPathComponent("node_modules/pkg", isDirectory: true)
-        try FileManager.default.createDirectory(at: dependencyTree, withIntermediateDirectories: true)
-        try Data(repeating: 0x06, count: 4_096).write(to: dependencyTree.appendingPathComponent("index.js"))
-
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            limits: ScanLimits(
-                maximumDetailedNodes: 1_000,
-                maximumDetailedDuration: 60,
-                maximumDirectoryEntries: 10_000,
-                maximumSummaryDuration: 0
-            ),
-            progress: { _, _, _ in }
-        )
-
-        let dependencies = try XCTUnwrap(root.children.first { $0.name == "node_modules" })
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - startedAt, 1)
-        XCTAssertEqual(dependencies.size, 0)
-        XCTAssertFalse(dependencies.isSizePending)
-        XCTAssertEqual(dependencies.children.first?.type, .incompleteSummary)
-    }
-
-    func testStandardScanAllowsANormalHomeDirectoryBeforeSummarizing() {
-        XCTAssertGreaterThanOrEqual(ScanLimits.standard.maximumDetailedNodes, 1_000_000)
-        XCTAssertTrue(ScanLimits.standard.maximumDetailedDuration.isInfinite)
-    }
-
-    func testUserDataIsScannedBeforeSystemBranches() {
-        let ordered = FileScanner.prioritizedUserData(in: [
-            URL(fileURLWithPath: "/System"),
-            URL(fileURLWithPath: "/Library"),
-            URL(fileURLWithPath: "/Users")
-        ])
-
-        XCTAssertEqual(ordered.map(\.path), ["/Users", "/System", "/Library"])
-    }
-
-    func testParseableAggregateOutputWithNonzeroExitIsIncomplete() {
-        let result = FileScanner.parseAggregateResult(
-            output: Data("401931272 /Users\n".utf8),
-            terminationStatus: 1
-        )
-
-        XCTAssertEqual(result, AggregateResult(size: 401_931_272 * 1_024, isComplete: false))
-    }
-
-    func testParseableAggregateOutputWithZeroExitIsComplete() {
-        let result = FileScanner.parseAggregateResult(
-            output: Data("4 /tmp/example\n".utf8),
-            terminationStatus: 0
-        )
-
-        XCTAssertEqual(result, AggregateResult(size: 4_096, isComplete: true))
-    }
-
-    func testDetailedScanBudgetFallsBackToAggregateSize() async throws {
-        let ordinaryTree = temporaryDirectory.appendingPathComponent("ordinary/a/b", isDirectory: true)
-        try FileManager.default.createDirectory(at: ordinaryTree, withIntermediateDirectories: true)
-        try Data(repeating: 0x04, count: 2_048).write(to: ordinaryTree.appendingPathComponent("item"))
-
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            limits: ScanLimits(
-                maximumDetailedNodes: 2,
-                maximumDetailedDuration: 60,
-                maximumDirectoryEntries: 10_000
-            ),
-            progress: { _, _, _ in }
-        )
-
-        let ordinary = try XCTUnwrap(root.children.first { $0.name == "ordinary" })
-        XCTAssertGreaterThanOrEqual(ordinary.size, 2_048)
-        XCTAssertTrue(ordinary.isSummarized)
-        XCTAssertTrue(ordinary.children.isEmpty)
-        XCTAssertEqual(root.size, ordinary.size)
-    }
-
-    func testImmediateBranchesHaveIndependentDetailedBudgets() async throws {
-        for name in ["first", "second"] {
-            let directory = temporaryDirectory.appendingPathComponent(name, isDirectory: true)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data(repeating: 0x07, count: 32).write(to: directory.appendingPathComponent("item"))
+        var snapshots: [String: UsageFolderSnapshot] = [:]
+        var finished = false
+        try await scanner.run { update in
+            update.folders.forEach { snapshots[$0.url.path] = $0 }
+            finished = update.isFinished
         }
 
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            limits: ScanLimits(
-                maximumDetailedNodes: 2,
-                maximumDetailedDuration: 60,
-                maximumDirectoryEntries: 10_000
-            ),
-            progress: { _, _, _ in }
-        )
-
-        XCTAssertEqual(root.children.count, 2)
-        XCTAssertTrue(root.children.allSatisfy { $0.children.first?.name == "item" })
+        XCTAssertTrue(finished)
+        let root = try XCTUnwrap(snapshots[temporaryDirectory.path])
+        XCTAssertEqual(root.folder.bytes, 23)
+        XCTAssertEqual(root.children.first?.entry.name, ".hidden-data")
+        XCTAssertEqual(root.children.first?.bytes, 23)
     }
 
-    func testSelectedRootKeepsItsImmediateBreakdown() async throws {
-        for index in 0..<3 {
-            try Data(repeating: 0x05, count: 1_024).write(
-                to: temporaryDirectory.appendingPathComponent("item-\(index)")
-            )
+    func testPackageContentsAreCountedWhenHiddenAndVisibleWhenEnabled() async throws {
+        let package = temporaryDirectory.appendingPathComponent("Example.app", isDirectory: true)
+        let contents = package.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try Data(repeating: 2, count: 37).write(to: contents.appendingPathComponent("payload"))
+
+        let hiddenScanner = ProgressiveUsageScan(
+            url: temporaryDirectory,
+            usePhysicalSize: false,
+            showPackageContents: false,
+            diagnosticsEnabled: false
+        )
+        var hiddenSnapshots: [String: UsageFolderSnapshot] = [:]
+        var hiddenFinished = false
+        try await hiddenScanner.run { update in
+            update.folders.forEach { hiddenSnapshots[$0.url.path] = $0 }
+            hiddenFinished = update.isFinished
         }
+        XCTAssertTrue(hiddenFinished)
+        let hiddenRoot = try XCTUnwrap(hiddenSnapshots[temporaryDirectory.path])
+        let hiddenPackage = try XCTUnwrap(hiddenRoot.children.first { $0.entry.url.path == package.path })
+        XCTAssertTrue(hiddenPackage.entry.isPackage)
+        XCTAssertEqual(hiddenPackage.bytes, 37)
+        XCTAssertFalse(hiddenPackage.entry.canInspect)
 
-        let root = try await FileScanner().scan(
+        let visibleScanner = ProgressiveUsageScan(
             url: temporaryDirectory,
-            showPackageContents: false,
             usePhysicalSize: false,
-            limits: ScanLimits(
-                maximumDetailedNodes: 1_000,
-                maximumDetailedDuration: 60,
-                maximumDirectoryEntries: 2
-            ),
-            progress: { _, _, _ in }
+            showPackageContents: true,
+            diagnosticsEnabled: false
         )
-
-        XCTAssertGreaterThanOrEqual(root.size, 3_072)
-        XCTAssertEqual(root.children.count, 3)
-        XCTAssertEqual(Set(root.children.map(\.name)), ["item-0", "item-1", "item-2"])
-    }
-
-    func testSummarizationPolicyCoversRepositoriesAndDependencyCaches() {
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/repo/.git")))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/repo/.venv")))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/repo/Pods")))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/System")))
-        XCTAssertFalse(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/repo/Sources")))
-    }
-
-    func testSummarizationPolicyKeepsOneLevelOfCacheDetail() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
-
-        XCTAssertFalse(FileScanner.isSummarizedWithoutDetail(caches))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(caches.appendingPathComponent("com.apple.Safari")))
-        XCTAssertFalse(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/project/DerivedData")))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(URL(fileURLWithPath: "/tmp/project/DerivedData/App-abc")))
-        XCTAssertTrue(FileScanner.isSummarizedWithoutDetail(home.appendingPathComponent(".cache/huggingface")))
-    }
-
-    func testTreeIsReadyBeforeBackgroundSizesResolve() async throws {
-        let dependencyTree = temporaryDirectory.appendingPathComponent("node_modules/pkg", isDirectory: true)
-        try FileManager.default.createDirectory(at: dependencyTree, withIntermediateDirectories: true)
-        try Data(repeating: 0x08, count: 4_096).write(to: dependencyTree.appendingPathComponent("index.js"))
-        try Data(repeating: 0x09, count: 512).write(to: temporaryDirectory.appendingPathComponent("note.txt"))
-
-        let readyState = ReadyState()
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            progress: { _, _, _ in },
-            treeReady: { root, pending in
-                let dependencies = root.children.first { $0.name == "node_modules" }
-                readyState.record(
-                    pending: pending,
-                    pendingFlag: dependencies?.isSizePending ?? false,
-                    sizeAtReady: root.size
-                )
-            },
-            sizesResolved: { remaining in readyState.recordResolved(remaining) }
-        )
-
-        XCTAssertEqual(readyState.pending, 1)
-        XCTAssertTrue(readyState.pendingFlag)
-        XCTAssertEqual(readyState.sizeAtReady, 512)
-        XCTAssertEqual(readyState.resolvedReports, [0])
-        XCTAssertGreaterThanOrEqual(root.size, 512 + 4_096)
-        XCTAssertEqual(root.children.first?.name, "node_modules")
-    }
-
-    func testScanIncludesHiddenFiles() async throws {
-        try Data(repeating: 0, count: 23).write(to: temporaryDirectory.appendingPathComponent(".hidden-data"))
-
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            progress: { _, _, _ in }
-        )
-
-        XCTAssertEqual(root.children.first { $0.name == ".hidden-data" }?.size, 23)
-    }
-
-    func testMainDiskScanCompactsSmallDescendants() async throws {
-        let outer = temporaryDirectory.appendingPathComponent("outer", isDirectory: true)
-        let inner = outer.appendingPathComponent("inner", isDirectory: true)
-        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
-        for index in 0..<20 {
-            try Data(repeating: 0, count: 32).write(to: inner.appendingPathComponent(".hidden-\(index)"))
+        var visibleSnapshots: [String: UsageFolderSnapshot] = [:]
+        var visibleFinished = false
+        try await visibleScanner.run { update in
+            update.folders.forEach { visibleSnapshots[$0.url.path] = $0 }
+            visibleFinished = update.isFinished
         }
+        XCTAssertTrue(visibleFinished)
+        let visibleRoot = try XCTUnwrap(visibleSnapshots[temporaryDirectory.path])
+        let visiblePackage = try XCTUnwrap(visibleRoot.children.first { $0.entry.url.path == package.path })
+        XCTAssertEqual(visiblePackage.bytes, 37)
+        XCTAssertTrue(visiblePackage.entry.canInspect)
 
-        let root = try await FileScanner().scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            mainDiskOnly: true,
-            progress: { _, _, _ in }
-        )
-
-        let innerNode = try XCTUnwrap(root.children.first?.children.first)
-        XCTAssertEqual(innerNode.size, 640)
-        XCTAssertTrue(innerNode.children.isEmpty)
-        XCTAssertTrue(innerNode.isSummarized)
-    }
-
-    func testProgressReportsDirectoriesAndMonotonicTotals() async throws {
-        let first = temporaryDirectory.appendingPathComponent("first", isDirectory: true)
-        let second = temporaryDirectory.appendingPathComponent("second", isDirectory: true)
-        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
-
-        let scanner = FileScanner()
-        var progress: [(files: Int, folders: Int)] = []
-        _ = try await scanner.scan(
-            url: temporaryDirectory,
-            showPackageContents: false,
-            usePhysicalSize: false,
-            progress: { _, files, folders in progress.append((files, folders)) }
-        )
-
-        XCTAssertFalse(progress.isEmpty)
-        XCTAssertTrue(progress.allSatisfy { $0.files >= 0 && $0.folders >= 1 })
-        let sortedProgress = progress.sorted { lhs, rhs in
-            lhs.files == rhs.files ? lhs.folders <= rhs.folders : lhs.files <= rhs.files
+        var inspectedSnapshots: [String: UsageFolderSnapshot] = [:]
+        var inspectionFinished = false
+        try await visibleScanner.inspect(package) { update in
+            update.folders.forEach { inspectedSnapshots[$0.url.path] = $0 }
+            inspectionFinished = update.isFinished
         }
-        XCTAssertEqual(progress.map { "\($0.files):\($0.folders)" }, sortedProgress.map { "\($0.files):\($0.folders)" })
+        XCTAssertTrue(inspectionFinished)
+        let packageContents = try XCTUnwrap(inspectedSnapshots[package.path])
+        XCTAssertEqual(packageContents.children.first?.entry.name, "Contents")
     }
 
-    func testCancellationIsPropagated() async throws {
+    func testProgressEntryCountsNeverDecrease() async throws {
         for index in 0..<300 {
-            let child = temporaryDirectory.appendingPathComponent(String(format: "%03d", index), isDirectory: true)
-            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
-            try Data(repeating: 0, count: 8).write(to: child.appendingPathComponent("item"))
+            try Data(repeating: 0, count: 16)
+                .write(to: temporaryDirectory.appendingPathComponent("file-\(index)"))
         }
-
-        let scanner = FileScanner()
-        let cancellationApplied = DispatchSemaphore(value: 0)
-        do {
-            _ = try await scanner.scan(
-                url: temporaryDirectory,
-                showPackageContents: false,
-                usePhysicalSize: false,
-                progress: { _, _, _ in
-                    Task {
-                        await scanner.cancel()
-                        cancellationApplied.signal()
-                    }
-                    _ = cancellationApplied.wait(timeout: .now() + 2)
-                }
-            )
-            XCTFail("scan should report cancellation")
-        } catch is CancellationError {
-            // The first callback blocks until cancel() has reached the actor.
-        }
-    }
-
-    func testMainDiskScanSkipsCloudAndMountedVolumes() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-
-        XCTAssertTrue(FileScanner.shouldSkipDuringMainDiskScan(
-            url: URL(fileURLWithPath: "/System/Volumes/Data"),
-            volumeURL: URL(fileURLWithPath: "/System/Volumes/Data")
-        ))
-        XCTAssertTrue(FileScanner.shouldSkipDuringMainDiskScan(
-            url: home.appendingPathComponent("Library/CloudStorage/OneDrive-Corporate"),
-            volumeURL: URL(fileURLWithPath: "/")
-        ))
-        XCTAssertTrue(FileScanner.shouldSkipDuringMainDiskScan(
-            url: home.appendingPathComponent("UnknownMount"),
-            volumeURL: nil
-        ))
-        XCTAssertFalse(FileScanner.shouldSkipDuringMainDiskScan(
-            url: home.appendingPathComponent("Documents"),
-            volumeURL: URL(fileURLWithPath: "/")
-        ))
-    }
-
-    func testMainDiskScanSkipsRootLookupNamespaces() throws {
-        for path in ["/.file", "/.nofollow", "/.resolve", "/.vol"] {
-            XCTAssertTrue(FileScanner.shouldSkipDuringMainDiskScan(
-                url: URL(fileURLWithPath: path, isDirectory: true),
-                volumeURL: URL(fileURLWithPath: "/")
-            ))
-        }
-
-        let rootEntries = try FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: "/"),
-            includingPropertiesForKeys: [],
-            options: []
-        )
-        let nofollow = try XCTUnwrap(rootEntries.first { $0.lastPathComponent == ".nofollow" })
-        XCTAssertTrue(FileScanner.shouldSkipDuringMainDiskScan(
-            url: nofollow,
-            volumeURL: URL(fileURLWithPath: "/")
-        ))
-
-        XCTAssertFalse(FileScanner.shouldSkipDuringMainDiskScan(
-            url: URL(fileURLWithPath: "/Users/example/.nofollow"),
-            volumeURL: URL(fileURLWithPath: "/")
-        ))
-    }
-
-    func testLiveMainDiskScanRespectsItsDeadline() async throws {
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        let root = try await FileScanner().scan(
-            url: URL(fileURLWithPath: "/"),
-            showPackageContents: false,
+        let scanner = ProgressiveUsageScan(
+            url: temporaryDirectory,
             usePhysicalSize: false,
-            mainDiskOnly: true,
-            limits: ScanLimits(
-                maximumDetailedNodes: 5_000,
-                maximumDetailedDuration: 1,
-                maximumDirectoryEntries: 10_000,
-                maximumSummaryDuration: 2
-            ),
-            progress: { _, _, _ in }
+            showPackageContents: false,
+            diagnosticsEnabled: false
         )
+        var observations: [(Int, Int)] = []
+        try await scanner.run { update in
+            observations.append((update.filesVisited, update.directoriesVisited))
+        }
 
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - startedAt, 30)
-        XCTAssertTrue(root.children.allSatisfy {
-            ![".file", ".nofollow", ".resolve", ".vol"].contains($0.name)
-        })
+        XCTAssertGreaterThan(observations.count, 1)
+        for (previous, current) in zip(observations, observations.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(current.0, previous.0)
+            XCTAssertGreaterThanOrEqual(current.1, previous.1)
+        }
+        XCTAssertEqual(observations.last?.0, 300)
     }
 
-    func testMainDiskAggregateExclusionsAreScopedToTheirRealParents() {
-        XCTAssertEqual(
-            FileScanner.summaryExcludedNames(for: URL(fileURLWithPath: "/System"), mainDiskOnly: true),
-            ["Volumes"]
+    func testMainDiskRootListingOmitsNetworkVolumeAndLookupNamespaces() throws {
+        let walker = try UsageWalker(
+            root: URL(fileURLWithPath: "/", isDirectory: true),
+            usePhysicalSize: false,
+            restrictToVolume: true
         )
-        XCTAssertEqual(
-            Set(FileScanner.summaryExcludedNames(
-                for: URL(fileURLWithPath: "/Users"),
-                mainDiskOnly: true
-            )),
-            ["CloudStorage", "Mobile Documents"]
-        )
-        XCTAssertTrue(FileScanner.summaryExcludedNames(
-            for: URL(fileURLWithPath: "/Users/carl/Documents/Volumes"),
-            mainDiskOnly: true
-        ).isEmpty)
-    }
-}
+        let cursor = try walker.makeCursor(for: walker.root)
+        defer { cursor.close() }
 
-private final class ReadyState: @unchecked Sendable {
-    private let lock = NSLock()
-    private(set) var pending = -1
-    private(set) var pendingFlag = false
-    private(set) var sizeAtReady: UInt64 = 0
-    private(set) var resolvedReports: [Int] = []
-
-    func record(pending: Int, pendingFlag: Bool, sizeAtReady: UInt64) {
-        lock.lock()
-        self.pending = pending
-        self.pendingFlag = pendingFlag
-        self.sizeAtReady = sizeAtReady
-        lock.unlock()
-    }
-
-    func recordResolved(_ remaining: Int) {
-        lock.lock()
-        resolvedReports.append(remaining)
-        lock.unlock()
+        let chunk = try cursor.next(maximumEntries: 1_024)
+        let excludedNames: Set<String> = [
+            "Network", "Volumes", ".file", ".nofollow", ".resolve", ".vol"
+        ]
+        XCTAssertTrue(Set(chunk.entries.map(\.name)).isDisjoint(with: excludedNames))
+        XCTAssertGreaterThan(chunk.metrics.skippedScopeEntries, 0)
     }
 }
 

@@ -23,7 +23,6 @@ struct DiskInventoryXApp: App {
                     appState.showOpenPanel()
                 }
                 .keyboardShortcut("o")
-                .disabled(appState.isScanning)
             }
 
             CommandGroup(after: .toolbar) {
@@ -31,7 +30,7 @@ struct DiskInventoryXApp: App {
                     appState.zoomIn()
                 }
                 .keyboardShortcut("+")
-                .disabled(appState.selectedNode == nil || !(appState.selectedNode?.isDirectory ?? false))
+                .disabled(!(appState.selectedNode?.canInspectContents ?? false))
 
                 Button("Zoom Out") {
                     appState.zoomOut()
@@ -47,7 +46,7 @@ struct DiskInventoryXApp: App {
                     }
                 }
                 .keyboardShortcut("r")
-                .disabled(appState.rootNode == nil || appState.isScanning)
+                .disabled(appState.rootNode == nil)
             }
 
             CommandGroup(after: .pasteboard) {
@@ -57,7 +56,8 @@ struct DiskInventoryXApp: App {
                     appState.requestMoveSelectedToTrash()
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(appState.selectedNodes.isEmpty && appState.selectedNode == nil)
+                .disabled(!appState.canMoveItemsToTrash
+                    || (appState.selectedNodes.isEmpty && appState.selectedNode == nil))
             }
         }
 

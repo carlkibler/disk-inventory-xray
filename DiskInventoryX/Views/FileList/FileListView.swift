@@ -13,42 +13,95 @@ struct FileListView: View {
 
     var body: some View {
         Group {
-            if let root = appState.displayRoot, !root.children.isEmpty {
+            if let root = appState.displayRoot {
                 VStack(spacing: 0) {
                     FileOutlineView(root: root, generation: appState.treeGeneration)
-                    if appState.pendingSummaryCount > 0 {
-                        BackgroundSizingBar(remaining: appState.pendingSummaryCount)
-                    }
+                        .overlay {
+                            if root.children.isEmpty {
+                                emptyState(for: root)
+                            }
+                        }
+                    scanStatus
                 }
-            } else if appState.displayRoot != nil {
-                ContentUnavailableView(
-                    "Folder Is Empty",
-                    systemImage: "folder",
-                    description: Text("This folder contains no visible files")
-                )
+            } else if appState.isScanning {
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Finding the largest folders…")
+                        .font(.headline)
+                    if let progress = appState.scanProgress {
+                        Text("\(progress.filesScanned.formatted()) files and \(progress.foldersScanned.formatted()) folders measured")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Stop scanning", action: appState.stopScan)
+                        .buttonStyle(.borderless)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Color.clear
             }
         }
         .navigationTitle("Files")
     }
-}
 
-private struct BackgroundSizingBar: View {
-    let remaining: Int
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-            Text("Sizing \(remaining) \(remaining == 1 ? "folder" : "folders") in the background…")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Spacer()
+    @ViewBuilder
+    private func emptyState(for root: FileNode) -> some View {
+        if root.isScanExcluded {
+            ContentUnavailableView("Some Locations Were Skipped", systemImage: "externaldrive.badge.exclamationmark")
+        } else if !root.hasLoadedContents && (appState.isScanning || appState.isInspecting) {
+            ContentUnavailableView("Reading Folder…", systemImage: "folder")
+        } else if root.isSizeIncomplete {
+            ContentUnavailableView("Folder Was Partially Scanned", systemImage: "exclamationmark.triangle")
+        } else {
+            ContentUnavailableView("Folder Is Empty", systemImage: "folder")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
+    }
+
+    @ViewBuilder
+    private var scanStatus: some View {
+        if appState.isScanning || appState.isInspecting {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                if appState.isInspecting {
+                    Text("Reading folder contents…")
+                } else {
+                    Text("Measured so far · \((appState.scanProgress?.filesScanned ?? 0).formatted()) files · \((appState.scanProgress?.foldersScanned ?? 0).formatted()) folders")
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("Stop", action: appState.stopScan).buttonStyle(.borderless)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.bar)
+        } else if let root = appState.rootNode, root.isSizeIncomplete || root.isScanExcluded {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle")
+                Text(root.isSizeIncomplete ? "Some sizes are partial." : "Locations outside the scan scope were skipped.")
+                Spacer()
+                diagnosticsButton
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.bar)
+        } else if appState.scanDiagnosticReport != nil {
+            HStack { Spacer(); diagnosticsButton }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+        }
+    }
+
+    @ViewBuilder
+    private var diagnosticsButton: some View {
+        if appState.scanDiagnosticReport != nil {
+            Button("Copy scan diagnostics", action: appState.copyScanDiagnostics)
+                .buttonStyle(.borderless)
+                .help("Copy local scan timings and counts")
+        }
     }
 }
 
@@ -97,9 +150,7 @@ struct FileOutlineView: NSViewRepresentable {
         coordinator.appState = appState
         if coordinator.root !== root || coordinator.generation != generation {
             let rootChanged = coordinator.root !== root
-            coordinator.root = root
-            coordinator.generation = generation
-            coordinator.outlineView?.reloadData()
+            coordinator.reload(root: root, generation: generation, rootChanged: rootChanged)
             if rootChanged, let outline = coordinator.outlineView {
                 DispatchQueue.main.async {
                     outline.window?.makeFirstResponder(outline)
@@ -115,6 +166,7 @@ struct FileOutlineView: NSViewRepresentable {
         var generation = 0
         weak var outlineView: NSOutlineView?
         private var isSyncingSelection = false
+        private var expandedNodes: Set<ObjectIdentifier> = []
         private let cellIdentifier = NSUserInterfaceItemIdentifier("FileRowCell")
 
         init(appState: AppState) {
@@ -123,6 +175,31 @@ struct FileOutlineView: NSViewRepresentable {
 
         private func node(for item: Any?) -> FileNode? {
             item == nil ? root : item as? FileNode
+        }
+
+        @MainActor
+        func reload(root: FileNode, generation: Int, rootChanged: Bool) {
+            self.root = root
+            self.generation = generation
+            guard let outlineView else { return }
+            let previousExpanded = rootChanged ? [] : expandedNodes
+            expandedNodes.removeAll()
+            isSyncingSelection = true
+            defer { isSyncingSelection = false }
+            outlineView.reloadData()
+            var queue = root.children
+            while let node = queue.popLast() {
+                guard previousExpanded.contains(node.id) else { continue }
+                outlineView.expandItem(node)
+                if outlineView.isItemExpanded(node) {
+                    expandedNodes.insert(node.id)
+                    queue.append(contentsOf: node.children)
+                }
+            }
+            let selectedRows = appState.selectedNodes.map { outlineView.row(forItem: $0) }
+            if !selectedRows.isEmpty {
+                outlineView.selectRowIndexes(IndexSet(selectedRows.filter { $0 >= 0 }), byExtendingSelection: false)
+            }
         }
 
         // MARK: Data source
@@ -136,7 +213,24 @@ struct FileOutlineView: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-            !((item as? FileNode)?.children.isEmpty ?? true)
+            guard let node = item as? FileNode else { return false }
+            return !node.children.isEmpty || (node.canInspectContents && !node.hasLoadedContents)
+        }
+
+        func outlineViewItemWillExpand(_ notification: Notification) {
+            guard !isSyncingSelection, let node = notification.userInfo?["NSObject"] as? FileNode,
+                  node.canInspectContents, !node.hasLoadedContents else { return }
+            appState.inspect(node)
+        }
+
+        func outlineViewItemDidExpand(_ notification: Notification) {
+            guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+            expandedNodes.insert(ObjectIdentifier(node))
+        }
+
+        func outlineViewItemDidCollapse(_ notification: Notification) {
+            guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+            expandedNodes.remove(ObjectIdentifier(node))
         }
 
         // MARK: Delegate
@@ -165,7 +259,7 @@ struct FileOutlineView: NSViewRepresentable {
         @objc func zoomIntoClickedRow(_ sender: Any?) {
             guard let outlineView, outlineView.clickedRow >= 0,
                   let node = outlineView.item(atRow: outlineView.clickedRow) as? FileNode,
-                  node.isDirectory, !node.children.isEmpty else { return }
+                  node.isDirectory else { return }
             MainActor.assumeIsolated {
                 appState.selectedNode = node
                 appState.zoomIn()
@@ -201,7 +295,10 @@ struct FileOutlineView: NSViewRepresentable {
 
             isSyncingSelection = true
             defer { isSyncingSelection = false }
-            ancestors.forEach { outlineView.expandItem($0) }
+            ancestors.forEach { ancestor in
+                guard ancestor.hasLoadedContents else { return }
+                outlineView.expandItem(ancestor)
+            }
             let row = outlineView.row(forItem: node)
             guard row >= 0 else { return }
             outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -279,6 +376,17 @@ struct FileRow: View {
 
             Spacer()
 
+            if node.isSizeIncomplete || node.isScanExcluded {
+                Image(systemName: node.isScanExcluded ? "externaldrive.badge.exclamationmark" : "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .help(node.isScanExcluded ? "Some locations were skipped" : "Some contents could not be measured")
+            } else if node.isSizePending {
+                Text("partial")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Measured so far. The folder total may increase as scanning continues.")
+            }
+
             // Kind (for non-folders and folders shown as one block)
             if !node.isDirectory || node.isSummarized {
                 Text(node.kindName)
@@ -288,7 +396,7 @@ struct FileRow: View {
             }
 
             // Size
-            Text(node.isSizePending ? "sizing…" : FileSizeFormatter.string(from: node.size))
+            Text(FileSizeFormatter.string(from: node.size))
                 .font(.body)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -308,13 +416,13 @@ struct FileRow: View {
         .contextMenu {
             FileNodeContextMenu(
                 node: node,
-                zoomAction: node.isDirectory && !node.children.isEmpty ? {
+                zoomAction: node.isDirectory && node.canInspectContents ? {
                     appState.selectedNode = node
                     appState.zoomIn()
                 } : nil,
-                trashAction: {
+                trashAction: appState.canMoveItemsToTrash ? {
                     appState.moveToTrash(node)
-                }
+                } : nil
             )
         }
     }

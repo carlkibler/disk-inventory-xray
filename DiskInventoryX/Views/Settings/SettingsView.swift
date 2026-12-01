@@ -35,12 +35,18 @@ struct GeneralSettingsTab: View {
     @AppStorage("ignoreCreatorCodes") private var ignoreCreatorCodes = true
     @AppStorage("showFreeSpace") private var showFreeSpace = true
     @AppStorage("showOtherSpace") private var showOtherSpace = true
+    @AppStorage("scanDiagnosticsEnabled") private var scanDiagnosticsEnabled = false
 
     var body: some View {
         Form {
             Section("File Sizes") {
-                Toggle("Show physical file size (disk space used)", isOn: $showPhysicalSize)
-                    .help("Show the actual disk space used instead of logical file size")
+                Toggle("Show allocated size", isOn: $showPhysicalSize)
+                    .help("Show allocated bytes attributed to paths. Shared APFS blocks can make the space recovered by deletion differ from this size.")
+            }
+
+            Section("Diagnostics") {
+                Toggle("Enable scan diagnostics", isOn: $scanDiagnosticsEnabled)
+                    .help("Keep local scan timings and work counts available to copy from scan results. Diagnostics are not uploaded.")
             }
 
             Section("Packages & Bundles") {
@@ -110,7 +116,7 @@ struct AboutTab: View {
                 .font(.title)
                 .fontWeight(.bold)
 
-            Text("Version 2.0")
+            Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown")")
                 .foregroundStyle(.secondary)
 
             Text("A disk usage visualization tool using treemaps")

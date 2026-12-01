@@ -38,8 +38,6 @@ if ! xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; the
   exit 1
 fi
 
-pkill -9 -f "Disk Inventory X-Ray" 2>/dev/null || true
-
 echo "==> Archiving (Release)…"
 rm -rf "$ARCHIVE"
 xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release \

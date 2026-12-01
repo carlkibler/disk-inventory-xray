@@ -11,7 +11,8 @@
 		A1000001234567890000002 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000002 /* AppState.swift */; };
 		A1000001234567890000003 /* FileNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000003 /* FileNode.swift */; };
 		A1000001234567890000004 /* FileKindStatistic.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000004 /* FileKindStatistic.swift */; };
-		A1000001234567890000005 /* FileScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000005 /* FileScanner.swift */; };
+		A1000001234567890000005 /* ProgressiveUsageScan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000005 /* ProgressiveUsageScan.swift */; };
+		A1000001234567890000015 /* UsageWalker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000017 /* UsageWalker.swift */; };
 		A1000001234567890000006 /* FileSizeFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000006 /* FileSizeFormatter.swift */; };
 		A1000001234567890000007 /* FileKindColorAssigner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000007 /* FileKindColorAssigner.swift */; };
 		A1000001234567890000008 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000008 /* ContentView.swift */; };
@@ -22,6 +23,7 @@
 		A1000001234567890000013 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000013 /* SettingsView.swift */; };
 		A1000001234567890000014 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1000002234567890000014 /* Assets.xcassets */; };
 		B1000001234567890000001 /* PerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000001234567890000001 /* PerformanceTests.swift */; };
+		B1000001234567890000002 /* ProgressiveUsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000001234567890000002 /* ProgressiveUsageTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -39,7 +41,8 @@
 		A1000002234567890000002 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		A1000002234567890000003 /* FileNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileNode.swift; sourceTree = "<group>"; };
 		A1000002234567890000004 /* FileKindStatistic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileKindStatistic.swift; sourceTree = "<group>"; };
-		A1000002234567890000005 /* FileScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileScanner.swift; sourceTree = "<group>"; };
+		A1000002234567890000005 /* ProgressiveUsageScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgressiveUsageScan.swift; sourceTree = "<group>"; };
+		A1000002234567890000017 /* UsageWalker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageWalker.swift; sourceTree = "<group>"; };
 		A1000002234567890000006 /* FileSizeFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileSizeFormatter.swift; sourceTree = "<group>"; };
 		A1000002234567890000007 /* FileKindColorAssigner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileKindColorAssigner.swift; sourceTree = "<group>"; };
 		A1000002234567890000008 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -54,6 +57,7 @@
 		A1000003234567890000001 /* DiskInventoryX.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Disk Inventory X-Ray.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		B3000001234567890000001 /* DiskInventoryXTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiskInventoryXTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B2000001234567890000001 /* PerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceTests.swift; sourceTree = "<group>"; };
+		B2000001234567890000002 /* ProgressiveUsageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgressiveUsageTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +91,7 @@
 			isa = PBXGroup;
 			children = (
 				B2000001234567890000001 /* PerformanceTests.swift */,
+				B2000001234567890000002 /* ProgressiveUsageTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -136,7 +141,8 @@
 		A1000005234567890000006 /* Services */ = {
 			isa = PBXGroup;
 			children = (
-				A1000002234567890000005 /* FileScanner.swift */,
+				A1000002234567890000005 /* ProgressiveUsageScan.swift */,
+				A1000002234567890000017 /* UsageWalker.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -298,7 +304,8 @@
 				A1000001234567890000002 /* AppState.swift in Sources */,
 				A1000001234567890000003 /* FileNode.swift in Sources */,
 				A1000001234567890000004 /* FileKindStatistic.swift in Sources */,
-				A1000001234567890000005 /* FileScanner.swift in Sources */,
+				A1000001234567890000005 /* ProgressiveUsageScan.swift in Sources */,
+				A1000001234567890000015 /* UsageWalker.swift in Sources */,
 				A1000001234567890000006 /* FileSizeFormatter.swift in Sources */,
 				A1000001234567890000007 /* FileKindColorAssigner.swift in Sources */,
 				A1000001234567890000008 /* ContentView.swift in Sources */,
@@ -315,6 +322,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B1000001234567890000001 /* PerformanceTests.swift in Sources */,
+				B1000001234567890000002 /* ProgressiveUsageTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -447,7 +455,7 @@
 				CODE_SIGN_ENTITLEMENTS = DiskInventoryX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = C4QKJU6M7M;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -459,7 +467,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.carlkibler.DiskInventoryXRay;
 				PRODUCT_MODULE_NAME = DiskInventoryX;
 				PRODUCT_NAME = "Disk Inventory X-Ray";
@@ -476,7 +484,7 @@
 				CODE_SIGN_ENTITLEMENTS = DiskInventoryX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = C4QKJU6M7M;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -488,7 +496,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.carlkibler.DiskInventoryXRay;
 				PRODUCT_MODULE_NAME = DiskInventoryX;
 				PRODUCT_NAME = "Disk Inventory X-Ray";

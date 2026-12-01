@@ -21,8 +21,9 @@ class AppState: ObservableObject {
 
     @Published var isScanning = false
     @Published var scanProgress: ScanProgress?
-    /// Folders still being sized in the background after the tree appeared.
-    @Published var pendingSummaryCount = 0
+    @Published var isInspecting = false
+    @Published var scanDiagnosticReport: String?
+    @Published private var isMovingItemsToTrash = false
     /// Bumped whenever the tree changes in place (sizes resolved, items trashed) so views
     /// that cache layout or rows know to rebuild.
     @Published var treeGeneration = 0
@@ -40,12 +41,21 @@ class AppState: ObservableObject {
     @AppStorage("ignoreCreatorCodes") var ignoreCreatorCodes = true
     @AppStorage("showFreeSpace") var showFreeSpace = true
     @AppStorage("showOtherSpace") var showOtherSpace = true
+    @AppStorage("scanDiagnosticsEnabled") var scanDiagnosticsEnabled = false
 
     // MARK: - Private
 
-    private var scanner: FileScanner?
+    private var scanner: ProgressiveUsageScan?
+    private var inspectionScanner: ProgressiveUsageScan?
+    private var latestScopedScan: ProgressiveUsageScan?
     private var activeScanToken = UUID()
+    private var inspectionTask: Task<Void, Never>?
+    private var requestedInspection: URL?
+    private var nodesByPath: [String: FileNode] = [:]
+    private var deferredMeasurements: [FileNode: UsageScanRow] = [:]
     private var scannedVolumeURL: URL?
+    private var scanUsesAllocatedSize = true
+    private var scanShowsPackageContents = false
     private var colorAssigner = FileKindColorAssigner()
 
     // MARK: - Computed Properties
@@ -54,10 +64,14 @@ class AppState: ObservableObject {
         zoomedNode ?? rootNode
     }
 
+    var canMoveItemsToTrash: Bool {
+        !isScanning && !isInspecting && !isMovingItemsToTrash
+    }
+
     // MARK: - Actions
 
     func showOpenPanel() {
-        guard !isScanning else { return }
+        guard !isMovingItemsToTrash else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -73,57 +87,54 @@ class AppState: ObservableObject {
     }
 
     func scan(url: URL) async {
-        // Cancel any existing scan
-        await scanner?.cancel()
-
+        guard !isMovingItemsToTrash else { return }
+        let previousScanners = [scanner, inspectionScanner].compactMap { $0 }
         let token = UUID()
         activeScanToken = token
+        inspectionTask?.cancel()
+        inspectionTask = nil
+        inspectionScanner = nil
+        latestScopedScan = nil
+        deferredMeasurements.removeAll()
+        requestedInspection = nil
+        isInspecting = false
         isScanning = true
-        scanProgress = ScanProgress(currentFolder: url.lastPathComponent, filesScanned: 0, foldersScanned: 0)
+        scanProgress = ScanProgress(filesScanned: 0, foldersScanned: 0)
+        scanDiagnosticReport = nil
         errorMessage = nil
         rootNode = nil
+        nodesByPath.removeAll()
         zoomedNode = nil
         zoomStack = []
         selectedNode = nil
         selectedNodes = []
         kindStatistics = []
-        pendingSummaryCount = 0
-        scannedVolumeURL = nil
+        scannedVolumeURL = url
+        scanUsesAllocatedSize = showPhysicalSize
+        scanShowsPackageContents = showPackageContents
 
-        let newScanner = FileScanner()
+        let newScanner = ProgressiveUsageScan(
+            url: url,
+            usePhysicalSize: scanUsesAllocatedSize,
+            showPackageContents: scanShowsPackageContents,
+            diagnosticsEnabled: scanDiagnosticsEnabled
+        )
         scanner = newScanner
+        for previousScanner in previousScanners {
+            await previousScanner.cancel()
+        }
+        guard activeScanToken == token else { return }
 
         do {
-            _ = try await newScanner.scan(
-                url: url,
-                showPackageContents: showPackageContents,
-                usePhysicalSize: showPhysicalSize,
-                mainDiskOnly: url.standardizedFileURL.path == "/",
-                progress: { [weak self] folder, files, folders in
-                    Task { @MainActor in
-                        guard let self, self.activeScanToken == token else { return }
-                        self.scanProgress = ScanProgress(
-                            currentFolder: folder,
-                            filesScanned: files,
-                            foldersScanned: folders
-                        )
-                    }
-                },
-                treeReady: { [weak self] root, pending in
-                    Task { @MainActor in
-                        guard let self, self.activeScanToken == token else { return }
-                        self.presentTree(root, scannedURL: url, pendingSummaries: pending)
-                    }
-                },
-                sizesResolved: { [weak self] remaining in
-                    Task { @MainActor in
-                        guard let self, self.activeScanToken == token else { return }
-                        self.treeSizesChanged(remaining: remaining)
-                    }
-                }
-            )
+            try await newScanner.run { [weak self] update in
+                guard let self, self.activeScanToken == token else { return }
+                self.apply(update)
+                self.scanProgress = ScanProgress(
+                    filesScanned: update.filesVisited,
+                    foldersScanned: update.directoriesVisited
+                )
+            }
         } catch is CancellationError {
-            // Scan was cancelled, ignore
         } catch {
             guard activeScanToken == token else { return }
             errorMessage = error.localizedDescription
@@ -131,25 +142,264 @@ class AppState: ObservableObject {
 
         guard activeScanToken == token else { return }
         isScanning = false
-        scanProgress = nil
-        pendingSummaryCount = 0
-    }
-
-    /// Shows the detailed tree while summarized folders are still being sized.
-    private func presentTree(_ root: FileNode, scannedURL: URL, pendingSummaries: Int) {
-        rootNode = root
-        isScanning = false
-        scanProgress = nil
-        pendingSummaryCount = pendingSummaries
-        scannedVolumeURL = scannedURL
-        calculateStatistics(for: root)
+        applyDeferredMeasurements()
         updateVolumeSpaceItems()
-    }
-
-    private func treeSizesChanged(remaining: Int) {
-        pendingSummaryCount = remaining
-        updateVolumeSpaceItems()
+        calculateStatistics(for: rootNode)
         treeGeneration += 1
+        startRequestedInspection()
+    }
+
+    func stopScan() {
+        guard isScanning || isInspecting else { return }
+        let currentScanners = [scanner, inspectionScanner].compactMap { $0 }
+        activeScanToken = UUID()
+        // Give subsequent folder opens a fresh measurement context. The last visible
+        // snapshot stays readable even after its producing task has been stopped.
+        scanner = nil
+        inspectionScanner = nil
+        latestScopedScan = nil
+        inspectionTask?.cancel()
+        inspectionTask = nil
+        requestedInspection = nil
+        isScanning = false
+        isInspecting = false
+        applyDeferredMeasurements()
+        for node in nodesByPath.values where node.isSizePending {
+            node.isSizePending = false
+            node.isSizeIncomplete = true
+        }
+        updateVolumeSpaceItems()
+        calculateStatistics(for: rootNode)
+        treeGeneration += 1
+        Task {
+            for currentScanner in currentScanners {
+                await currentScanner.cancel()
+            }
+        }
+    }
+
+    func inspect(_ node: FileNode) {
+        guard node.canInspectContents, !node.isSpecialItem, !isMovingItemsToTrash,
+              nodesByPath[node.url.path] === node else { return }
+        guard isScanning || !node.hasLoadedContents || node.isSizeIncomplete else { return }
+        if isScanning, let scanner {
+            let token = activeScanToken
+            Task { [weak self] in
+                let handled = await scanner.prioritize(node.url)
+                guard !handled, let self, self.activeScanToken == token else { return }
+                self.requestedInspection = node.url
+                self.startRequestedInspection()
+            }
+        } else {
+            requestedInspection = node.url
+            startRequestedInspection()
+        }
+    }
+
+    private func startRequestedInspection() {
+        guard inspectionTask == nil, let url = requestedInspection else { return }
+        requestedInspection = nil
+        guard let node = nodesByPath[url.path], !node.hasLoadedContents || node.isSizeIncomplete else { return }
+        isInspecting = true
+        let token = activeScanToken
+        inspectionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.loadContents(of: node, token: token)
+            } catch is CancellationError {
+            } catch {
+                guard self.activeScanToken == token else { return }
+                node.isSizePending = false
+                node.isSizeIncomplete = true
+                node.hasLoadedContents = true
+                self.errorMessage = error.localizedDescription
+            }
+            guard self.activeScanToken == token else { return }
+            self.inspectionTask = nil
+            self.inspectionScanner = nil
+            self.isInspecting = false
+            self.calculateStatistics(for: self.rootNode)
+            self.updateVolumeSpaceItems()
+            self.treeGeneration += 1
+            self.startRequestedInspection()
+        }
+    }
+
+    private func loadContents(of node: FileNode, token: UUID) async throws {
+        for existing in [latestScopedScan, scanner].compactMap({ $0 }) where !node.isSizeIncomplete {
+            do {
+                try await existing.inspect(node.url) { [weak self] update in
+                    guard let self, self.activeScanToken == token else { return }
+                    self.apply(update, includeReport: false)
+                }
+                return
+            } catch UsageScanError.folderUnavailable {
+                // A completed measurement may have fallen out of the breakdown cache.
+            }
+        }
+        guard activeScanToken == token else { return }
+        try Task.checkCancellation()
+        let scoped = ProgressiveUsageScan(
+            url: node.url, usePhysicalSize: scanUsesAllocatedSize,
+            showPackageContents: scanShowsPackageContents, diagnosticsEnabled: scanDiagnosticsEnabled
+        )
+        inspectionScanner = scoped
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let previousReport = scanDiagnosticReport
+        try await scoped.run { [weak self] update in
+            guard let self, self.activeScanToken == token else { return }
+            let previousSize = node.size
+            let previousPending = node.isSizePending
+            self.apply(update, includeReport: previousReport == nil)
+            if update.isFinished {
+                self.latestScopedScan = scoped
+                if let row = update.folders.first(where: { $0.folder.entry.path == node.url.path })?.folder {
+                    node.size = previousSize
+                    if self.isScanning {
+                        self.deferredMeasurements[node] = row
+                        node.isSizePending = previousPending
+                    } else {
+                        self.mergeMeasurement(row, for: node)
+                    }
+                }
+                if let previousReport, let diagnostic = update.diagnostics {
+                    let firstRows = diagnostic.timeToFirstRows.map { String(format: "%.3f s", $0) } ?? "none"
+                    let duration = ProcessInfo.processInfo.systemUptime - startedAt
+                    self.scanDiagnosticReport = previousReport.components(separatedBy: "\n\nLatest folder inspection").first
+                        .map { $0 + "\n\nLatest folder inspection\nFirst rows: \(firstRows)\nElapsed: \(String(format: "%.3f s", duration))" }
+                }
+            } else {
+                // The parent still includes the original contribution until this
+                // focused measurement has finished, even as child rows arrive.
+                node.size = previousSize
+            }
+        }
+    }
+
+    private func applyDeferredMeasurements() {
+        for (node, row) in deferredMeasurements.sorted(by: {
+            $0.key.url.pathComponents.count < $1.key.url.pathComponents.count
+        }) {
+            mergeMeasurement(row, for: node)
+        }
+        deferredMeasurements.removeAll()
+    }
+
+    private func mergeMeasurement(_ row: UsageScanRow, for node: FileNode) {
+        guard nodesByPath[node.url.path] === node else { return }
+        let previousSize = node.size
+        updateNode(node, from: row)
+        replaceContribution(from: node.parent, old: previousSize, new: node.size)
+        var ancestor = node.parent
+        while let folder = ancestor {
+            if node.isSizeIncomplete { folder.isSizeIncomplete = true }
+            if node.isScanExcluded { folder.isScanExcluded = true }
+            ancestor = folder.parent
+        }
+    }
+
+    private func apply(_ update: UsageScanUpdate, includeReport: Bool = true) {
+        if includeReport, let diagnostics = update.diagnostics {
+            scanDiagnosticReport = diagnostics.report
+        }
+        guard !update.folders.isEmpty else { return }
+
+        let folders = update.folders.sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
+        if rootNode == nil, let first = folders.first {
+            let root = makeNode(for: first.folder)
+            rootNode = root
+            nodesByPath[root.url.path] = root
+        }
+        for snapshot in folders {
+            guard let folder = nodesByPath[snapshot.url.path] else { continue }
+            updateNode(folder, from: snapshot.folder)
+            folder.hasLoadedContents = snapshot.isEnumerated
+            let existingChildren = folder.children
+            var items: [FileNode] = []
+            for row in snapshot.children {
+                let path = row.entry.url.path
+                let child: FileNode
+                if let existing = nodesByPath[path],
+                   existing.isDirectory == row.entry.isDirectory, existing.isPackage == row.entry.isPackage {
+                    child = existing
+                } else {
+                    child = makeNode(for: row)
+                }
+                updateNode(child, from: row)
+                child.parent = folder
+                nodesByPath[path] = child
+                items.append(child)
+            }
+            let kept = Set(items)
+            for child in existingChildren where !child.isSpecialItem && !kept.contains(child) {
+                forget(child)
+            }
+            if snapshot.omittedCount > 0 {
+                let summary = FileNode(
+                    url: folder.url.appendingPathComponent("<Other items>"),
+                    name: "Other items (\(snapshot.omittedCount.formatted()))",
+                    size: snapshot.omittedBytes,
+                    type: .summary
+                )
+                summary.parent = folder
+                items.append(summary)
+            }
+            folder.children = items
+        }
+        if let node = selectedNode, !node.isSpecialItem, nodesByPath[node.url.path] !== node {
+            selectedNode = nil
+        }
+        if let zoomedNode, nodesByPath[zoomedNode.url.path] !== zoomedNode {
+            zoomStack.removeAll { nodesByPath[$0.url.path] !== $0 }
+            zoomOut()
+        }
+        selectedNodes = Set(selectedNodes.filter { !$0.isSpecialItem && nodesByPath[$0.url.path] === $0 })
+        treeGeneration += 1
+    }
+
+    private func makeNode(for row: UsageScanRow) -> FileNode {
+        FileNode(
+            url: row.entry.url,
+            name: row.entry.name,
+            isDirectory: row.entry.isDirectory,
+            isPackage: row.entry.isPackage
+        )
+    }
+
+    private func updateNode(_ node: FileNode, from row: UsageScanRow) {
+        node.size = row.bytes
+        node.measuredEntry = row.entry
+        node.canInspectContents = row.entry.canInspect
+        node.isSizePending = row.coverage == .measuring
+        node.isSizeIncomplete = row.coverage == .incomplete
+        node.isScanExcluded = row.coverage == .excluded
+    }
+
+    private func forget(_ node: FileNode) {
+        if nodesByPath[node.url.path] === node {
+            nodesByPath.removeValue(forKey: node.url.path)
+        }
+        for child in node.children where !child.isSpecialItem {
+            forget(child)
+        }
+        node.parent = nil
+    }
+
+    private func replaceContribution(from parent: FileNode?, old: UInt64, new: UInt64) {
+        var ancestor = parent
+        while let folder = ancestor {
+            let otherBytes = folder.size - min(folder.size, old)
+            let (total, overflow) = otherBytes.addingReportingOverflow(new)
+            folder.size = overflow ? .max : total
+            folder.children.sort { $0.size > $1.size }
+            ancestor = folder.parent
+        }
+    }
+
+    func copyScanDiagnostics() {
+        guard let scanDiagnosticReport else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(scanDiagnosticReport, forType: .string)
     }
 
     func scanPreset(url: URL) async {
@@ -162,7 +412,9 @@ class AppState: ObservableObject {
     }
 
     func zoomIn() {
-        guard let selected = selectedNode, selected.isDirectory else { return }
+        guard let selected = selectedNode, selected !== displayRoot,
+              nodesByPath[selected.url.path] === selected,
+              selected.canInspectContents || (selected.isDirectory && !selected.children.isEmpty) else { return }
 
         if let current = zoomedNode {
             zoomStack.append(current)
@@ -171,6 +423,7 @@ class AppState: ObservableObject {
         }
 
         zoomedNode = selected
+        inspect(selected)
     }
 
     func zoomOut() {
@@ -193,8 +446,9 @@ class AppState: ObservableObject {
     }
 
     func requestMoveToTrash(_ nodes: [FileNode]) {
+        guard canMoveItemsToTrash else { return }
         let candidates = nodes
-            .filter { !$0.isSpecialItem }
+            .filter { !$0.isSpecialItem && nodesByPath[$0.url.path] === $0 }
             .sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
         var nodes: [FileNode] = []
         for candidate in candidates {
@@ -230,47 +484,53 @@ class AppState: ObservableObject {
     }
 
     private func performMoveToTrash(_ nodes: [FileNode]) {
-        guard !nodes.isEmpty else { return }
+        guard canMoveItemsToTrash, !nodes.isEmpty,
+              nodes.allSatisfy({ $0 !== rootNode && nodesByPath[$0.url.path] === $0 }) else { return }
         let nextSelection = nextSelection(afterDeleting: Set(nodes))
-        let urls = nodes.map(\.url)
-        let token = activeScanToken
+        let entries = nodes.compactMap(\.measuredEntry)
+        guard entries.count == nodes.count else { return }
+        isMovingItemsToTrash = true
 
         Task {
-            do {
-                try await Task.detached(priority: .utility) {
-                    for url in urls {
-                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            let result = await Task.detached(priority: .utility) { () -> (moved: Int, error: String?) in
+                var moved = 0
+                for entry in entries {
+                    guard entry.stillIdentifiesSameItem() else {
+                        return (moved, "“\(entry.name)” changed since it was scanned. Refresh the scan before moving it to the Trash.")
                     }
-                }.value
-                // A rescan replaced the tree these nodes belonged to; nothing left to update.
-                guard activeScanToken == token else { return }
-
-                var ancestors = Set(nodes.compactMap(\.parent))
-                for node in nodes {
-                    node.parent?.children.removeAll { $0 === node }
-                    // Detach so a background size landing later cannot flow into the live tree.
-                    node.parent = nil
-                }
-
-                while !ancestors.isEmpty {
-                    let currentLevel = ancestors
-                    ancestors.removeAll()
-                    for node in currentLevel {
-                        node.recalculateSize()
-                        if let parent = node.parent {
-                            ancestors.insert(parent)
-                        }
+                    do {
+                        try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
+                        moved += 1
+                    } catch {
+                        return (moved, error.localizedDescription)
                     }
                 }
-
+                return (moved, nil)
+            }.value
+            if result.moved > 0 {
+                // The scanner's snapshots predate the mutation. Subsequent folder
+                // opens get a fresh scoped scan and replace just their contribution.
+                scanner = nil
+                latestScopedScan = nil
+                for node in nodes.prefix(result.moved) {
+                    let parent = node.parent
+                    parent?.children.removeAll { $0 === node }
+                    replaceContribution(from: parent, old: node.size, new: 0)
+                    forget(node)
+                }
+                if let zoomedNode, nodesByPath[zoomedNode.url.path] !== zoomedNode {
+                    zoomToRoot()
+                }
+                zoomStack.removeAll { nodesByPath[$0.url.path] !== $0 }
                 selectedNode = nextSelection
                 selectedNodes = nextSelection.map { [$0] } ?? []
                 calculateStatistics(for: rootNode)
                 updateVolumeSpaceItems()
                 treeGeneration += 1
-            } catch {
-                errorMessage = error.localizedDescription
-                await refresh()
+            }
+            isMovingItemsToTrash = false
+            if let error = result.error {
+                errorMessage = error
             }
         }
     }
@@ -403,7 +663,6 @@ class AppState: ObservableObject {
         guard let root = rootNode, let url = scannedVolumeURL else { return }
 
         root.children.removeAll { [.otherSpace, .unscannedSpace, .freeSpace].contains($0.type) }
-        root.size = root.children.reduce(0) { $0 + $1.size }
         defer { root.children.sort { $0.size > $1.size } }
 
         guard showFreeSpace || showOtherSpace else { return }
@@ -435,8 +694,9 @@ class AppState: ObservableObject {
             let freeSize = UInt64(availableCapacity)
             let otherSize = unscannedSize(total: totalSize, free: freeSize, scanned: scannedSize)
 
-            if showOtherSpace && otherSize > 0 {
-                let scanIsIncomplete = root.containsNode { $0.type == .incompleteSummary }
+            if showOtherSpace && scanUsesAllocatedSize && otherSize > 0 {
+                let scanIsIncomplete = root.isSizeIncomplete
+                    || root.containsNode { $0.type == .incompleteSummary || $0.isScanExcluded }
                 let otherItem = FileNode(
                     url: url.appendingPathComponent(scanIsIncomplete ? "<Not Scanned>" : "<Other Space>"),
                     name: scanIsIncomplete ? "Not Scanned" : "Other Space",
@@ -462,8 +722,6 @@ class AppState: ObservableObject {
                 root.children.append(freeItem)
             }
 
-            root.size = root.children.reduce(0) { $0 + $1.size }
-
         } catch {
             // Ignore volume info errors
         }
@@ -473,7 +731,6 @@ class AppState: ObservableObject {
 // MARK: - Supporting Types
 
 struct ScanProgress {
-    let currentFolder: String
     let filesScanned: Int
     let foldersScanned: Int
 }

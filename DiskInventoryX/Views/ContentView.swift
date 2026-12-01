@@ -63,7 +63,6 @@ struct ContentView: View {
                     Label("Open Folder", systemImage: "folder")
                 }
                 .help("Open a folder to analyze")
-                .disabled(appState.isScanning)
 
                 Divider()
 
@@ -71,7 +70,7 @@ struct ContentView: View {
                     Label("Zoom In", systemImage: "plus.magnifyingglass")
                 }
                 .help("Zoom into selected folder")
-                .disabled(appState.selectedNode == nil || !(appState.selectedNode?.isDirectory ?? false))
+                .disabled(!(appState.selectedNode?.canInspectContents ?? false))
 
                 Button(action: { appState.zoomOut() }) {
                     Label("Zoom Out", systemImage: "minus.magnifyingglass")
@@ -93,16 +92,10 @@ struct ContentView: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Rescan current folder")
-                .disabled(appState.rootNode == nil || appState.isScanning)
+                .disabled(appState.rootNode == nil)
             }
         }
         .navigationTitle(navigationTitle)
-        .overlay {
-            if appState.isScanning {
-                ScanningOverlay()
-                    .allowsHitTesting(false)
-            }
-        }
     }
 
     private var navigationTitle: String {
@@ -229,50 +222,6 @@ struct WelcomeView: View {
                 }
             }
             .frame(width: 280)
-        }
-    }
-}
-
-// MARK: - Scanning Overlay
-
-struct ScanningOverlay: View {
-    @EnvironmentObject private var appState: AppState
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.3)
-                .ignoresSafeArea()
-
-            VStack(spacing: 16) {
-                ProgressView()
-                    .scaleEffect(1.5)
-
-                Text("Scanning...")
-                    .font(.headline)
-
-                Text("Large caches and system folders are sized in the background once the tree appears.")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let progress = appState.scanProgress {
-                    VStack(spacing: 4) {
-                        Text(progress.currentFolder)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        Text("\(progress.filesScanned) files, \(progress.foldersScanned) folders")
-                            .font(.body)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-            .padding(24)
-            .frame(width: 460)
-            .padding(32)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         }
     }
 }

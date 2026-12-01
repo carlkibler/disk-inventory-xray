@@ -45,7 +45,7 @@ enum TreeMapLayout {
             return results
         }
 
-        let totalWeight = Double(node.size)
+        let totalWeight = children.reduce(0.0) { $0 + Double($1.size) }
 
         guard totalWeight > 0 else { return results }
 

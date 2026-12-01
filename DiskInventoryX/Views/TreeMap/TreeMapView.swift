@@ -16,12 +16,14 @@ struct TreeMapView: View {
     @EnvironmentObject private var appState: AppState
 
     @State private var hoveredNode: FileNode?
-    @State private var layoutRootID: ObjectIdentifier?
-    @State private var layoutSize: CGSize = .zero
-    @State private var layoutChildCount = 0
-    @State private var layoutRootSize: UInt64 = 0
     @State private var layoutRects: [TreeMapRect] = []
     @State private var layoutCache: [ObjectIdentifier: TreeMapRect] = [:]
+
+    private struct LayoutInputs: Equatable {
+        let rootID: ObjectIdentifier
+        let generation: Int
+        let size: CGSize
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -50,9 +52,9 @@ struct TreeMapView: View {
                     .gesture(
                         SpatialTapGesture(count: 2)
                             .onEnded { value in
-                                if let node = nodeAt(point: value.location), node.isDirectory {
+                                if let node = nodeAt(point: value.location), node.canInspectContents {
                                     selectedNode = node
-                                    NotificationCenter.default.post(name: .zoomIn, object: nil)
+                                    appState.zoomIn()
                                 }
                             }
                     )
@@ -65,23 +67,10 @@ struct TreeMapView: View {
                         }
                     }
             }
-            .onAppear {
-                updateLayoutIfNeeded(for: geometry.size)
-            }
-            .onChange(of: root.id) { _ in
-                updateLayoutIfNeeded(for: geometry.size)
-            }
-            .onChange(of: root.children.count) { _ in
-                updateLayoutIfNeeded(for: geometry.size)
-            }
-            .onChange(of: root.size) { _ in
-                updateLayoutIfNeeded(for: geometry.size)
-            }
-            .onChange(of: geometry.size) { newSize in
-                updateLayoutIfNeeded(for: newSize)
-            }
-            .onChange(of: appState.treeGeneration) { _ in
-                updateLayoutIfNeeded(for: geometry.size, force: true)
+            .onChange(of: LayoutInputs(
+                rootID: root.id, generation: appState.treeGeneration, size: geometry.size
+            ), initial: true) { _, inputs in
+                updateLayout(for: inputs.size)
             }
         }
         .background(Color(nsColor: .controlBackgroundColor))
@@ -94,13 +83,13 @@ struct TreeMapView: View {
             if let node = hoveredNode ?? selectedNode {
                 FileNodeContextMenu(
                     node: node,
-                    zoomAction: node.isDirectory ? {
+                    zoomAction: node.isDirectory && node.canInspectContents ? {
                         selectedNode = node
-                        NotificationCenter.default.post(name: .zoomIn, object: nil)
+                        appState.zoomIn()
                     } : nil,
-                    trashAction: {
+                    trashAction: appState.canMoveItemsToTrash ? {
                         appState.moveToTrash(node)
-                    }
+                    } : nil
                 )
             }
         }
@@ -215,23 +204,13 @@ struct TreeMapView: View {
 
     // MARK: - Hit Testing
 
-    private func updateLayoutIfNeeded(for size: CGSize, force: Bool = false) {
-        let rootID = ObjectIdentifier(root)
-        let childCount = root.children.count
-        let rootSize = root.size
-        guard force || rootID != layoutRootID || size != layoutSize ||
-                childCount != layoutChildCount || rootSize != layoutRootSize else { return }
-
-        let rects = TreeMapLayout.layout(
+    private func updateLayout(for size: CGSize) {
+        let rects = root.size == 0 && root.children.isEmpty ? [] : TreeMapLayout.layout(
             node: root,
             rect: CGRect(origin: .zero, size: size),
             colorProvider: colorProvider
         )
 
-        layoutRootID = rootID
-        layoutSize = size
-        layoutChildCount = childCount
-        layoutRootSize = rootSize
         layoutRects = rects
         layoutCache = Dictionary(uniqueKeysWithValues: rects.map {
             (ObjectIdentifier($0.node), $0)
@@ -277,6 +256,15 @@ struct InfoBar: View {
             Text(FileSizeFormatter.string(from: node.size))
                 .fontWeight(.medium)
                 .monospacedDigit()
+
+            if node.isSizePending {
+                Text("partial")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if node.isSizeIncomplete || node.isScanExcluded {
+                Image(systemName: node.isScanExcluded ? "externaldrive.badge.exclamationmark" : "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
         }
         .font(.body)
         .padding(.horizontal, 12)
@@ -286,10 +274,6 @@ struct InfoBar: View {
 }
 
 // MARK: - Notifications
-
-extension Notification.Name {
-    static let zoomIn = Notification.Name("zoomIn")
-}
 
 #Preview {
     let root = FileNode(url: URL(fileURLWithPath: "/"), name: "Root", isDirectory: true, size: 1000)

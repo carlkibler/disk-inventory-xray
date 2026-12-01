@@ -8,6 +8,33 @@ An updated version of Tjark Derlien's Disk Inventory X for modern Macs running A
 
 The original Objective-C application remains under `src/` for reference.
 
+## Scanning
+
+The file list shows folder names and measured sizes while the scan is still running.
+Open a folder with its disclosure arrow or double-click it to focus the scan on its
+largest children. This works for build directories and dependency caches too.
+After a scan, the app reuses recent large-folder breakdowns and reads any missing
+breakdown on demand.
+
+The scanner reads filesystem metadata in bounded chunks. Each path contributes once
+to its parent. The file list retains the largest 500 entries in each folder and rolls
+the rest into an Other items row. Partial results, read failures, and locations outside
+the scan scope are labeled. Allocated size is attributed to each path, so hard links
+can appear under multiple names and shared filesystem blocks can make the reclaimable
+space differ from the displayed size.
+
+Enable scan diagnostics in Settings before starting a scan to get a copyable local
+report. It includes time to first results, the slowest directory chunk, and counts
+of visited and skipped entries. The report omits paths and filenames.
+
+## Scanner verification
+
+Run `./run-tests.sh -parallel-testing-enabled NO -jobs 4` on Apple silicon.
+The scan fixtures cover early results, hard links, symlinks, the largest items in a
+wide folder, scope exclusions, cancellation, and opening a folder after its breakdown
+has been evicted. Compare time to first rows, time to a measured folder, and total scan
+time on the same local folders using the diagnostics report.
+
 ## Install
 
 Grab the latest release from [this fork](https://github.com/carlkibler/disk-inventory-xray/releases). Unzip it and drag Disk Inventory X-Ray to `/Applications`.
