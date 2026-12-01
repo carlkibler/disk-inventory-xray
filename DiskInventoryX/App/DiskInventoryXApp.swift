@@ -26,6 +26,12 @@ struct DiskInventoryXApp: App {
             }
 
             CommandGroup(after: .toolbar) {
+                Button(appState.showTreeMap ? "Hide Treemap" : "Show Treemap") {
+                    appState.showTreeMap.toggle()
+                }
+
+                Divider()
+
                 Button("Zoom In") {
                     appState.zoomIn()
                 }

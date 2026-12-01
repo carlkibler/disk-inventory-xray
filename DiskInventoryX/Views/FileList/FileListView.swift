@@ -395,6 +395,16 @@ struct FileRow: View {
                     .lineLimit(1)
             }
 
+            if let date = node.measuredEntry?.modificationDate, !node.isSpecialItem {
+                Text(date, format: .dateTime.year().month(.abbreviated).day())
+                    .help("Last modified: \(date.formatted(date: .abbreviated, time: .shortened))")
+                    .accessibilityLabel("Last modified \(date.formatted(date: .abbreviated, time: .shortened))")
+                    .frame(width: 105, alignment: .trailing)
+                    .foregroundStyle(.secondary)
+            } else {
+                Color.clear.frame(width: 105, height: 1)
+            }
+
             // Size
             Text(FileSizeFormatter.string(from: node.size))
                 .font(.body)

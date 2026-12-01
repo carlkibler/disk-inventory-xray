@@ -16,6 +16,7 @@ struct UsageEntry: Sendable {
     let canInspect: Bool
     let canMeasure: Bool
     let bytes: UInt64
+    let modificationDate: Date
 
     fileprivate let device: dev_t
     fileprivate let inode: ino_t
@@ -232,6 +233,7 @@ struct UsageWalker: Sendable {
             canInspect: isDirectory && (!isPackage || showPackageContents),
             canMeasure: isDirectory,
             bytes: byteCount,
+            modificationDate: Date(timeIntervalSince1970: TimeInterval(item.st_mtimespec.tv_sec) + TimeInterval(item.st_mtimespec.tv_nsec) / 1_000_000_000),
             device: item.st_dev,
             inode: item.st_ino
         )
@@ -371,6 +373,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
                 canInspect: isDirectory && (!isPackage || showPackageContents),
                 canMeasure: isDirectory,
                 bytes: bytes,
+                modificationDate: Date(timeIntervalSince1970: TimeInterval(item.st_mtimespec.tv_sec) + TimeInterval(item.st_mtimespec.tv_nsec) / 1_000_000_000),
                 device: item.st_dev,
                 inode: item.st_ino
             ))

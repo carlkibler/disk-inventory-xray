@@ -33,6 +33,7 @@ class AppState: ObservableObject {
 
     @Published var kindStatistics: [FileKindStatistic] = []
     @Published var selectedKind: String?
+    @Published var showTreeMap = false
 
     // MARK: - Settings
 

@@ -50,12 +50,15 @@ struct ContentView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
-        } content: {
-            FileListView()
-                .navigationSplitViewColumnWidth(min: 400, ideal: 700, max: .infinity)
         } detail: {
-            TreeMapContainerView()
-                .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 320)
+            HSplitView {
+                FileListView()
+                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                if appState.showTreeMap {
+                    TreeMapContainerView()
+                        .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                }
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -93,6 +96,13 @@ struct ContentView: View {
                 }
                 .help("Rescan current folder")
                 .disabled(appState.rootNode == nil)
+
+                Divider()
+
+                Button(action: { appState.showTreeMap.toggle() }) {
+                    Label(appState.showTreeMap ? "Hide Treemap" : "Show Treemap", systemImage: "sidebar.right")
+                }
+                .help(appState.showTreeMap ? "Hide treemap" : "Show treemap")
             }
         }
         .navigationTitle(navigationTitle)

@@ -22,6 +22,32 @@ final class ProgressiveUsageTests: XCTestCase {
         }
     }
 
+    func testModificationDatesArePreservedForFilesAndFolders() async throws {
+        let folder = temporaryDirectory.appendingPathComponent("folder", isDirectory: true)
+        let file = folder.appendingPathComponent("file")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data([1]).write(to: file)
+        let fileDate = Date(timeIntervalSince1970: 1_600_000_000)
+        let folderDate = Date(timeIntervalSince1970: 1_500_000_000)
+        try FileManager.default.setAttributes([.modificationDate: fileDate], ofItemAtPath: file.path)
+        try FileManager.default.setAttributes([.modificationDate: folderDate], ofItemAtPath: folder.path)
+
+        let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                           showPackageContents: false, diagnosticsEnabled: false)
+        var root: UsageFolderSnapshot?
+        try await scanner.run { update in
+            if let snapshot = update.folders.first(where: { $0.url == self.temporaryDirectory }) {
+                root = snapshot
+            }
+        }
+        XCTAssertEqual(try XCTUnwrap(root?.children.first).entry.modificationDate.timeIntervalSince1970,
+                       folderDate.timeIntervalSince1970, accuracy: 1)
+        var contents: UsageFolderSnapshot?
+        try await scanner.inspect(folder) { update in contents = update.folders.first }
+        XCTAssertEqual(try XCTUnwrap(contents?.children.first).entry.modificationDate.timeIntervalSince1970,
+                       fileDate.timeIntervalSince1970, accuracy: 1)
+    }
+
     func testPublishesUsefulRowsBeforeScanCompletesAndReportsExactLogicalTotals() async throws {
         let rootURL = temporaryDirectory!
         let project = temporaryDirectory.appendingPathComponent(".build", isDirectory: true)
