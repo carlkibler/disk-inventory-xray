@@ -149,7 +149,7 @@ enum FileColumn: String, CaseIterable {
 
     var width: CGFloat {
         switch self {
-        case .name: return 260
+        case .name: return 320
         case .kind: return 120
         case .modified: return 100
         case .size: return 150
@@ -216,6 +216,8 @@ struct FileOutlineView: NSViewRepresentable {
             coordinator.reload(root: root, generation: generation, rootChanged: rootChanged)
             if rootChanged, let outline = coordinator.outlineView {
                 DispatchQueue.main.async {
+                    // Fits the name column to the space the fixed columns leave.
+                    outline.sizeToFit()
                     outline.window?.makeFirstResponder(outline)
                 }
             }
@@ -235,6 +237,7 @@ struct FileOutlineView: NSViewRepresentable {
         /// Each folder's rows in the chosen order, kept until the tree or the order changes.
         private var sortedChildren: [ObjectIdentifier: (folder: FileNode, rows: [FileNode])] = [:]
         private var lastRowRebuild: TimeInterval = 0
+        private var hasPendingRebuild = false
 
         init(appState: AppState) {
             self.appState = appState
@@ -273,6 +276,16 @@ struct FileOutlineView: NSViewRepresentable {
                 }
                 guard rowsChanged else {
                     refreshVisibleCells(in: outlineView)
+                    // Reports can pause, for example behind a macOS permission prompt, so a
+                    // postponed reorder is retried without waiting for the next one.
+                    if !mayReorder && !hasPendingRebuild {
+                        hasPendingRebuild = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                            guard let self else { return }
+                            self.hasPendingRebuild = false
+                            if let root = self.root { self.reload(root: root, generation: self.generation, rootChanged: false) }
+                        }
+                    }
                     return
                 }
             }
@@ -357,7 +370,7 @@ struct FileOutlineView: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, typeSelectStringFor tableColumn: NSTableColumn?, item: Any) -> String? {
-            (item as? FileNode)?.name
+            (item as? FileNode)?.displayName
         }
 
         func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -489,7 +502,7 @@ struct FileOutlineView: NSViewRepresentable {
                     : first.size < second.size ? .orderedAscending : .orderedDescending
             }
             if order == .orderedSame {
-                let names = first.name.localizedStandardCompare(second.name)
+                let names = first.displayName.localizedStandardCompare(second.displayName)
                 return column == .name && !ascending ? names == .orderedDescending : names == .orderedAscending
             }
             return order == (ascending ? .orderedAscending : .orderedDescending)
@@ -508,6 +521,8 @@ private final class FileCellView: NSTableCellView {
 
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    /// The real location of a folder shown under a friendly name.
+    private let detail = NSTextField(labelWithString: "")
     private let noteIcon = NSImageView()
     private let noteLabel = NSTextField(labelWithString: "")
     private let bar = SizeBarView()
@@ -518,11 +533,17 @@ private final class FileCellView: NSTableCellView {
         label.lineBreakMode = .byTruncatingMiddle
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        detail.textColor = .tertiaryLabelColor
+        detail.lineBreakMode = .byTruncatingHead
+        detail.setContentHuggingPriority(.init(249), for: .horizontal)
+        detail.setContentCompressionResistancePriority(.init(249), for: .horizontal)
+        label.setContentHuggingPriority(.init(251), for: .horizontal)
         noteLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         noteLabel.textColor = .secondaryLabelColor
         noteIcon.contentTintColor = .secondaryLabelColor
 
-        let stack = NSStackView(views: [icon, label, noteIcon, noteLabel, bar])
+        let stack = NSStackView(views: [icon, label, detail, noteIcon, noteLabel, bar])
         stack.distribution = .fill
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 8)
@@ -550,6 +571,8 @@ private final class FileCellView: NSTableCellView {
         bar.isHidden = column != .size
         noteIcon.isHidden = true
         noteLabel.isHidden = true
+        detail.isHidden = column != .name
+        detail.stringValue = ""
         label.textColor = column == .name ? .labelColor : .secondaryLabelColor
         label.alignment = column == .size ? .right : .left
         label.font = column == .size
@@ -560,7 +583,12 @@ private final class FileCellView: NSTableCellView {
         switch column {
         case .name:
             icon.image = node.icon
-            label.stringValue = node.name
+            label.stringValue = node.displayName
+            if node.friendlyName != nil {
+                detail.stringValue = (node.url.path as NSString).abbreviatingWithTildeInPath
+                label.toolTip = node.url.path
+                detail.toolTip = node.url.path
+            }
             if let note = node.coverageNote {
                 if let symbol = note.symbol {
                     noteIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: note.text)
@@ -658,7 +686,7 @@ extension FileNode {
         case .systemVolumes:
             return "Separate macOS volumes that share this disk's space: virtual memory swap files, boot files, and downloaded updates. macOS manages them."
         case .unscannedSpace:
-            return "Space in use that the scan could not attribute to a folder: folders macOS did not allow Disk Inventory X-Ray to read, iCloud and other cloud storage folders, local Time Machine snapshots, and the Recovery volume. With Full Disk Access, protected folders appear in the results."
+            return "Space in use that the scan could not attribute to a folder: folders macOS did not allow Disk Inventory X-Ray to read, local Time Machine snapshots, and the Recovery volume. With Full Disk Access, protected folders appear in the results."
         case .otherSpace:
             return "Space in use outside the files a scan can see, such as local snapshots and filesystem bookkeeping."
         case .summary, .incompleteSummary:

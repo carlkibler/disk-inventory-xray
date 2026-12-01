@@ -32,10 +32,6 @@ class AppState: ObservableObject {
 
     /// Items the last scan could not read. Their contents are missing from the sizes.
     @Published var unreadableItemCount = 0
-    @Published var trashUsage = TrashUsage.measuring
-    /// Bumped when the Trash contents change so its size is measured again.
-    @Published var trashGeneration = 0
-    @Published private(set) var isEmptyingTrash = false
 
     @Published var kindStatistics: [FileKindStatistic] = []
     @Published var selectedKind: String?
@@ -61,7 +57,6 @@ class AppState: ObservableObject {
     private var nodesByPath: [String: FileNode] = [:]
     private var deferredMeasurements: [FileNode: UsageScanRow] = [:]
     private var scannedVolumeURL: URL?
-    private var trashChangedSinceScan = false
     private(set) var scanUsesAllocatedSize = true
     private var scanShowsPackageContents = false
     private var colorAssigner = FileKindColorAssigner()
@@ -109,7 +104,6 @@ class AppState: ObservableObject {
         isScanning = true
         scanProgress = ScanProgress(filesScanned: 0, foldersScanned: 0)
         scanDiagnosticReport = nil
-        trashChangedSinceScan = false
         unreadableItemCount = 0
         errorMessage = nil
         rootNode = nil
@@ -412,7 +406,7 @@ class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Trash and access
+    // MARK: - Access
 
     /// Full Disk Access is the only way to list this folder, so listing it is the probe.
     /// A change to it only takes effect when the app is reopened, so one probe is enough.
@@ -425,70 +419,6 @@ class AppState: ObservableObject {
     func openFullDiskAccessSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    private var trashURL: URL? {
-        try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-    }
-
-    func refreshTrashUsage() async {
-        guard let path = trashURL?.standardizedFileURL.path else {
-            trashUsage = .unavailable
-            return
-        }
-        // A scan that just measured the Trash already has the answer. Walk it only otherwise.
-        if !trashChangedSinceScan, scanUsesAllocatedSize, let node = nodesByPath[path],
-           !node.isSizePending, !node.wasMeasurementStopped {
-            trashUsage = node.isUnreadable ? .unavailable : .measured(node.size)
-            return
-        }
-        let scan = ProgressiveUsageScan(
-            url: URL(fileURLWithPath: path, isDirectory: true), usePhysicalSize: true,
-            showPackageContents: false, diagnosticsEnabled: false
-        )
-        do {
-            try await scan.run { [weak self] update in
-                guard update.isFinished, let trash = update.folders.first(where: { $0.url.path == path })?.folder else { return }
-                self?.trashUsage = trash.coverage == .unreadable ? .unavailable : .measured(trash.bytes)
-            }
-        } catch is CancellationError {
-        } catch {
-            trashUsage = .unavailable
-        }
-    }
-
-    func openTrashInFinder() {
-        guard let trashURL else { return }
-        NSWorkspace.shared.open(trashURL)
-    }
-
-    /// Finder does the erasing, so every volume's Trash and items in use are handled
-    /// the same way as its own Empty Trash command.
-    func emptyTrash() {
-        guard !isEmptyingTrash else { return }
-        isEmptyingTrash = true
-        Task {
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                var error: NSDictionary?
-                NSAppleScript(source: """
-                    with timeout of 3600 seconds
-                        tell application "Finder" to empty trash
-                    end timeout
-                    """)?.executeAndReturnError(&error)
-                guard let error else { return nil }
-                switch error[NSAppleScript.errorNumber] as? Int {
-                case -128: return nil // Cancelled in Finder's own warning.
-                case -1743: return "Allow Disk Inventory X-Ray to control Finder in System Settings > Privacy & Security > Automation, then try again."
-                default: return error[NSAppleScript.errorMessage] as? String ?? "Finder could not empty the Trash."
-                }
-            }.value
-            isEmptyingTrash = false
-            if let failure { errorMessage = failure }
-            trashChangedSinceScan = true
-            trashGeneration += 1
-            updateVolumeSpaceItems()
-            treeGeneration += 1
-        }
     }
 
     func copyScanDiagnostics() {
@@ -606,8 +536,6 @@ class AppState: ObservableObject {
             if result.moved > 0 {
                 // Retained breakdowns stay usable: the only ones naming a moved item belong
                 // to its ancestors, whose rows are already loaded and are adjusted here.
-                trashChangedSinceScan = true
-                trashGeneration += 1
                 for node in nodes.prefix(result.moved) {
                     let parent = node.parent
                     parent?.children.removeAll { $0 === node }
@@ -810,7 +738,7 @@ class AppState: ObservableObject {
                     || root.containsNode { $0.type == .incompleteSummary || $0.isScanExcluded }
                 let otherItem = FileNode(
                     url: url.appendingPathComponent(scanIsIncomplete ? "<Not Scanned>" : "<Other Space>"),
-                    name: scanIsIncomplete ? "Not Scanned (protected folders, cloud files, snapshots)" : "Other Space",
+                    name: scanIsIncomplete ? "Not Scanned (protected folders, snapshots)" : "Other Space",
                     isDirectory: false,
                     isPackage: false,
                     size: otherSize,
@@ -840,13 +768,6 @@ class AppState: ObservableObject {
 }
 
 // MARK: - Supporting Types
-
-enum TrashUsage: Equatable {
-    case measuring
-    case measured(UInt64)
-    /// macOS did not allow the Trash to be read.
-    case unavailable
-}
 
 struct ScanProgress {
     let filesScanned: Int

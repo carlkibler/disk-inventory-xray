@@ -46,6 +46,13 @@ class FileNode: Identifiable {
     weak var parent: FileNode?
     var children: [FileNode] = []
 
+    /// A plain description for a folder whose real name says little about what it holds.
+    private(set) lazy var friendlyName: String? = type == .regular && isDirectory
+        ? Self.friendlyName(forPath: url.path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+        : nil
+
+    var displayName: String { friendlyName ?? name }
+
     // Lazily computed properties
     private var _kindName: String?
     private var _icon: NSImage?
@@ -154,6 +161,41 @@ class FileNode: Identifiable {
 
     func containsNode(where predicate: (FileNode) -> Bool) -> Bool {
         predicate(self) || children.contains { $0.containsNode(where: predicate) }
+    }
+
+    // MARK: - Friendly names
+
+    private static let friendlyHomeFolders = [
+        ".Trash": "Trash",
+        "Library/Mobile Documents": "iCloud files synced to this Mac",
+        "Library/Mobile Documents/com~apple~CloudDocs": "iCloud Drive",
+        "Library/CloudStorage": "Cloud storage synced to this Mac",
+        "Library/Application Support": "App data",
+        "Library/Caches": "App caches",
+        "Library/Containers": "Sandboxed app data",
+        "Library/Group Containers": "Data shared between apps",
+        "Library/Developer/CoreSimulator": "iOS Simulator devices",
+        "Library/Developer/Xcode/DerivedData": "Xcode build products",
+    ]
+
+    static func friendlyName(forPath path: String, home: String) -> String? {
+        guard path.hasPrefix(home + "/") else { return nil }
+        let relative = String(path.dropFirst(home.count + 1))
+        if let known = friendlyHomeFolders[relative] { return known }
+
+        let folder = (relative as NSString).deletingLastPathComponent
+        let name = (relative as NSString).lastPathComponent
+        if folder == "Library/CloudStorage" {
+            // "GoogleDrive-name@example.com" is a provider and the account it syncs.
+            let parts = name.split(separator: "-", maxSplits: 1).map(String.init)
+            let provider = parts[0] == "GoogleDrive" ? "Google Drive" : parts[0]
+            return parts.count == 2 ? "\(provider) (\(parts[1]))" : provider
+        }
+        if folder == "Library/Mobile Documents", let app = name.split(separator: "~").last, app != name {
+            // "iCloud~md~obsidian" and "com~apple~Pages" are one app's iCloud documents.
+            return "\(app) (iCloud)"
+        }
+        return nil
     }
 
     // MARK: - Tree Operations

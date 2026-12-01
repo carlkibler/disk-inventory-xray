@@ -474,6 +474,19 @@ final class ProgressiveUsageTests: XCTestCase {
         XCTAssertEqual(node.children.first { $0.name == "locked" }?.isUnreadable, true)
     }
 
+    func testFoldersWithOpaqueNamesGetFriendlyNames() {
+        func name(_ relative: String) -> String? {
+            FileNode.friendlyName(forPath: "/Users/sam/" + relative, home: "/Users/sam")
+        }
+        XCTAssertEqual(name("Library/Mobile Documents"), "iCloud files synced to this Mac")
+        XCTAssertEqual(name("Library/Mobile Documents/com~apple~CloudDocs"), "iCloud Drive")
+        XCTAssertEqual(name("Library/Mobile Documents/iCloud~md~obsidian"), "obsidian (iCloud)")
+        XCTAssertEqual(name("Library/CloudStorage/GoogleDrive-sam@example.com"), "Google Drive (sam@example.com)")
+        XCTAssertEqual(name("Library/CloudStorage/Dropbox"), "Dropbox")
+        XCTAssertNil(name("Documents"))
+        XCTAssertNil(FileNode.friendlyName(forPath: "/Users/other/Library/Caches", home: "/Users/sam"))
+    }
+
     func testFileListSortsByTheChosenColumnAndKeepsCombinedRowLast() {
         let small = FileNode(url: URL(fileURLWithPath: "/t/beta.txt"), size: 10)
         let large = FileNode(url: URL(fileURLWithPath: "/t/Alpha"), isDirectory: true, size: 30)

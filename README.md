@@ -17,22 +17,24 @@ After a scan, the app keeps the breakdowns of the 2,048 largest folders, so open
 one of them does not read the disk again. A smaller folder is read when it is opened.
 Click a column header to sort by name, kind, modification date, or size.
 
-The scanner reads filesystem metadata in bounded chunks and can read separate
-directories in parallel. It uses up to two readers on Macs with 8 GiB of RAM or
+The scanner reads each directory's entries and metadata together with
+`getattrlistbulk`, in bounded chunks, and can read separate directories in parallel.
+That avoids a system call and a kernel vnode per file. It uses up to two readers on Macs with 8 GiB of RAM or
 less or six active CPU cores or fewer, and up to four on larger Macs. With two
 active cores or fewer it uses one reader. Each path contributes once to its parent.
 The file list retains the largest 500 entries in each folder and rolls
 the rest into an Other items row. A folder macOS did not allow the app to read shows a
 lock, and the status bar counts the unreadable items and links to Full Disk Access.
 For the main disk, space the scan cannot attribute is listed as two rows: the macOS
-swap, boot, and update volumes, and Not Scanned, which covers protected folders, cloud
-storage folders, and local snapshots. Allocated size is attributed to each path, so hard links
+swap, boot, and update volumes, and Not Scanned, which covers protected folders and
+local snapshots. Allocated size is attributed to each path, so hard links
 can appear under multiple names and shared filesystem blocks can make the reclaimable
 space differ from the displayed size.
 
 Scans stay on the selected supported local volume. Choose an external disk
-separately to scan it. Cloud placeholders are left offline, and an online-only
-folder is marked skipped instead of being downloaded. A cloud file's logical size
+separately to scan it. iCloud and cloud storage folders are scanned for what is stored on this Mac and
+listed under a plain name beside their path. Cloud placeholders are left offline, and
+an online-only folder is marked skipped instead of being downloaded. A cloud file's logical size
 can include data stored remotely.
 
 Enable scan diagnostics in Settings before starting a scan to get a copyable local
