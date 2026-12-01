@@ -11,8 +11,13 @@ import Foundation
 enum UsageCoverage: Sendable, Equatable {
     case measuring
     case complete
+    /// Some contents beneath this folder could not be read, so its size is a lower bound.
     case incomplete
+    /// The folder itself could not be listed.
+    case unreadable
     case excluded
+
+    var isMissingContents: Bool { self == .incomplete || self == .unreadable }
 }
 
 struct UsageScanRow: Sendable {
@@ -34,6 +39,7 @@ struct UsageScanUpdate: Sendable {
     let folders: [UsageFolderSnapshot]
     let filesVisited: Int
     let directoriesVisited: Int
+    let unreadableItems: Int
     let isFinished: Bool
     let diagnostics: UsageScanDiagnostics?
 }
@@ -81,7 +87,9 @@ struct UsageScanDiagnostics: Sendable {
 actor ProgressiveUsageScan {
     private static let entriesPerChunk = 128
     private static let visibleRowLimit = 500
-    private static let cachedFolderLimit = 64
+    /// Breakdowns of the largest folders stay available after the scan, so opening
+    /// one of them does not walk the filesystem again.
+    static let cachedFolderLimit = 2_048
     private static let cursorLimit = 192
 
     private let rootURL: URL
@@ -416,6 +424,7 @@ actor ProgressiveUsageScan {
         } else {
             metrics.failures += 1
             folder.hasFailure = true
+            folder.isUnreadable = folder.entryCount == 0
         }
         folder.listingFinished = true
         closeCursor(folder)
@@ -444,7 +453,7 @@ actor ProgressiveUsageScan {
                 if parent.entry.canInspect || parent.entry.path == rootPath {
                     parent.ranking.add(result)
                 }
-                parent.hasFailure = parent.hasFailure || result.coverage == .incomplete
+                parent.hasFailure = parent.hasFailure || result.coverage.isMissingContents
                 parent.hasExcludedContent = parent.hasExcludedContent || result.coverage == .excluded
                 markWatchedDirty(parent.entry.path)
             }
@@ -474,6 +483,8 @@ actor ProgressiveUsageScan {
         let coverage: UsageCoverage
         if !folder.listingFinished || !folder.pendingChildren.isEmpty {
             coverage = .measuring
+        } else if folder.isUnreadable {
+            coverage = .unreadable
         } else if folder.hasFailure {
             coverage = .incomplete
         } else if folder.hasExcludedContent {
@@ -569,7 +580,8 @@ actor ProgressiveUsageScan {
         ) : nil
         return UsageScanUpdate(
             folders: folders, filesVisited: metrics.files,
-            directoriesVisited: metrics.directories, isFinished: finished, diagnostics: diagnostics
+            directoriesVisited: metrics.directories, unreadableItems: metrics.failures,
+            isFinished: finished, diagnostics: diagnostics
         )
     }
 
@@ -599,6 +611,7 @@ actor ProgressiveUsageScan {
         var entryCount = 0
         var listingFinished = false
         var hasFailure = false
+        var isUnreadable = false
         var hasExcludedContent = false
 
         init(entry: UsageEntry, parentPath: String?) {

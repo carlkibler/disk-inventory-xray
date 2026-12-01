@@ -181,6 +181,18 @@ final class ProgressiveUsageContractTests: XCTestCase {
                        ["/Volumes/Work": ["Share", "Cloud"]])
     }
 
+    func testStartupVolumeUsageCountsOnlyUnscannedVolumesInTheSameContainer() {
+        let mounts = UsageMountTable(mounts: [
+            .init(path: "/", type: "apfs", isLocal: true, device: "/dev/disk3s1s1", usedBytes: 100),
+            .init(path: "/System/Volumes/Data", type: "apfs", isLocal: true, device: "/dev/disk3s5", usedBytes: 900),
+            .init(path: "/System/Volumes/VM", type: "apfs", isLocal: true, device: "/dev/disk3s6", usedBytes: 8),
+            .init(path: "/System/Volumes/Preboot", type: "apfs", isLocal: true, device: "/dev/disk3s2", usedBytes: 10),
+            .init(path: "/Volumes/Simulator", type: "apfs", isLocal: true, device: "/dev/disk31s1", usedBytes: 18),
+        ])
+
+        XCTAssertEqual(mounts.bytesOnUnscannedStartupVolumes(), 18)
+    }
+
     func testVolumePolicyChecksIntermediateSymlinkBeforeOpeningItsTarget() throws {
         let path = try XCTUnwrap(realpath(temporaryDirectory.path, nil))
         defer { free(path) }

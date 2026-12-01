@@ -49,11 +49,11 @@ struct ContentView: View {
     private var browserView: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
+                .navigationSplitViewColumnWidth(min: 240, ideal: 260, max: 340)
         } detail: {
             HSplitView {
                 FileListView()
-                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
                 if appState.showTreeMap {
                     TreeMapContainerView()
                         .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)

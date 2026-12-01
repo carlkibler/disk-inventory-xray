@@ -525,6 +525,8 @@ struct UsageMountTable {
         let path: String
         let type: String
         let isLocal: Bool
+        var device = ""
+        var usedBytes: UInt64 = 0
 
         var supportsLocalScan: Bool {
             isLocal && ["apfs", "hfs", "exfat", "msdos", "ntfs", "udf", "cd9660"].contains(type)
@@ -543,7 +545,9 @@ struct UsageMountTable {
             return Mount(
                 path: withUnsafeBytes(of: info.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) },
                 type: withUnsafeBytes(of: info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) },
-                isLocal: info.f_flags & UInt32(MNT_LOCAL) != 0
+                isLocal: info.f_flags & UInt32(MNT_LOCAL) != 0,
+                device: withUnsafeBytes(of: info.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) },
+                usedBytes: (info.f_blocks - min(info.f_blocks, info.f_bfree)) * UInt64(info.f_bsize)
             )
         })
     }
@@ -592,6 +596,21 @@ struct UsageMountTable {
             path = next
         }
         return path
+    }
+
+    /// Space used by the startup disk's other mounted APFS volumes (swap, boot files,
+    /// pending updates). They share its capacity, and a scan of "/" does not enter them.
+    func bytesOnUnscannedStartupVolumes() -> UInt64 {
+        func container(_ device: String) -> Substring? {
+            // "/dev/disk3s1s1" and "/dev/disk3s6" both belong to container "disk3".
+            guard device.hasPrefix("/dev/disk"),
+                  let slice = device.dropFirst("/dev/disk".count).firstIndex(of: "s") else { return nil }
+            return device[..<slice]
+        }
+        guard let startup = mounts.first(where: { $0.path == "/" }).flatMap({ container($0.device) }) else { return 0 }
+        let scanned: Set<String> = ["/", "/System/Volumes/Data"]
+        return mounts.filter { !scanned.contains($0.path) && $0.type == "apfs" && container($0.device) == startup }
+            .reduce(0) { $0 + $1.usedBytes }
     }
 
     func childrenToSkip(under root: String, restrictToVolume: Bool) -> [String: Set<String>] {

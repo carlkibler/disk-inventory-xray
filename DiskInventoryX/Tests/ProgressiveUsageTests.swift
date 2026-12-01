@@ -430,10 +430,11 @@ final class ProgressiveUsageTests: XCTestCase {
         let cold = temporaryDirectory.appendingPathComponent("small-folder", isDirectory: true)
         try FileManager.default.createDirectory(at: cold, withIntermediateDirectories: false)
         try Data([1]).write(to: cold.appendingPathComponent("small-file"))
-        for index in 0..<65 {
-            let large = temporaryDirectory.appendingPathComponent("folder-\(index)", isDirectory: true)
-            try FileManager.default.createDirectory(at: large, withIntermediateDirectories: false)
-            try Data(repeating: 1, count: 16_384).write(to: large.appendingPathComponent("data"))
+        // More large folders than the scan retains, grouped so each level stays a short list.
+        for index in 0...ProgressiveUsageScan.cachedFolderLimit {
+            let large = temporaryDirectory.appendingPathComponent("group-\(index % 8)/folder-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: large, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 8_192).write(to: large.appendingPathComponent("data"))
         }
 
         let state = AppState()
@@ -446,5 +447,45 @@ final class ProgressiveUsageTests: XCTestCase {
         XCTAssertTrue(loaded)
         XCTAssertEqual(small.children.first?.name, "small-file")
         XCTAssertEqual(root.size, initialTotal)
+    }
+
+    func testFolderWithUnreadableContentsOpensFromTheRetainedBreakdown() async throws {
+        let projects = temporaryDirectory.appendingPathComponent("projects", isDirectory: true)
+        let locked = projects.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let notes = projects.appendingPathComponent("notes")
+        try Data(repeating: 1, count: 100).write(to: notes)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+
+        let state = AppState()
+        await state.scan(url: temporaryDirectory)
+        XCTAssertEqual(state.unreadableItemCount, 1)
+        let node = try XCTUnwrap(state.rootNode?.children.first { $0.name == "projects" })
+        XCTAssertTrue(node.isSizeIncomplete)
+        XCTAssertFalse(node.isUnreadable)
+
+        // A second walk of the folder would no longer find this file.
+        try FileManager.default.removeItem(at: notes)
+        state.inspect(node)
+        let loaded = await waitUntil { node.hasLoadedContents && !state.isInspecting }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(node.children.map(\.name).sorted(), ["locked", "notes"])
+        XCTAssertEqual(node.children.first { $0.name == "locked" }?.isUnreadable, true)
+    }
+
+    func testFileListSortsByTheChosenColumnAndKeepsCombinedRowLast() {
+        let small = FileNode(url: URL(fileURLWithPath: "/t/beta.txt"), size: 10)
+        let large = FileNode(url: URL(fileURLWithPath: "/t/Alpha"), isDirectory: true, size: 30)
+        let free = FileNode(url: URL(fileURLWithPath: "/t/<Free Space>"), name: "Free Space", size: 20, type: .freeSpace)
+        let combined = FileNode(url: URL(fileURLWithPath: "/t/<Other items>"), name: "Other items (4)", size: 99, type: .summary)
+        let nodes = [combined, small, free, large]
+
+        XCTAssertEqual(FileOutlineView.sorted(nodes, by: .size, ascending: false).map(\.name),
+                       ["Alpha", "Free Space", "beta.txt", "Other items (4)"])
+        XCTAssertEqual(FileOutlineView.sorted(nodes, by: .name, ascending: true).map(\.name),
+                       ["Alpha", "beta.txt", "Free Space", "Other items (4)"])
+        XCTAssertEqual(FileOutlineView.sorted(nodes, by: .name, ascending: false).map(\.name),
+                       ["beta.txt", "Alpha", "Free Space", "Other items (4)"])
     }
 }

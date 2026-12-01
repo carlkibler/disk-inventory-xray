@@ -257,14 +257,7 @@ struct InfoBar: View {
                 .fontWeight(.medium)
                 .monospacedDigit()
 
-            if node.isSizePending {
-                Text("partial")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if node.isSizeIncomplete || node.isScanExcluded {
-                Image(systemName: node.isScanExcluded ? "externaldrive.badge.exclamationmark" : "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            }
+            CoverageBadge(node: node)
         }
         .font(.body)
         .padding(.horizontal, 12)

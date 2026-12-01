@@ -13,6 +13,7 @@ enum FileNodeType: Equatable {
     case regular
     case otherSpace
     case unscannedSpace
+    case systemVolumes
     case freeSpace
     case summary
     case incompleteSummary
@@ -33,6 +34,10 @@ class FileNode: Identifiable {
     /// The displayed size includes only the entries measured so far.
     var isSizePending = false
     var isSizeIncomplete = false
+    /// macOS did not allow this folder to be listed.
+    var isUnreadable = false
+    /// Scanning was stopped before this folder was measured. Opening it measures it.
+    var wasMeasurementStopped = false
     var isScanExcluded = false
     var canInspectContents = false
     var hasLoadedContents = false
@@ -69,6 +74,8 @@ class FileNode: Identifiable {
             _kindName = "Other Space"
         case .unscannedSpace:
             _kindName = "Not Scanned"
+        case .systemVolumes:
+            _kindName = "macOS Volumes"
         case .freeSpace:
             _kindName = "Free Space"
         case .summary:
@@ -78,9 +85,10 @@ class FileNode: Identifiable {
         case .regular:
             if isDirectory && !isPackage {
                 _kindName = isSummarized ? "Summarized Folder" : "Folder"
-            } else if let utType = utType {
-                _kindName = utType.localizedDescription ?? utType.identifier
+            } else if let utType, utType != .data, let description = utType.localizedDescription {
+                _kindName = description
             } else {
+                // Finder's name for a file whose type macOS does not recognize.
                 _kindName = "Document"
             }
         }
@@ -109,7 +117,10 @@ class FileNode: Identifiable {
             _icon = NSImage(systemSymbolName: "questionmark.folder", accessibilityDescription: "Other Space")
                 ?? NSImage(named: NSImage.folderName)!
         case .unscannedSpace:
-            _icon = NSImage(systemSymbolName: "exclamationmark.folder", accessibilityDescription: "Not Scanned")
+            _icon = NSImage(systemSymbolName: "lock.rectangle.stack", accessibilityDescription: "Not Scanned")
+                ?? NSImage(named: NSImage.folderName)!
+        case .systemVolumes:
+            _icon = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "macOS Volumes")
                 ?? NSImage(named: NSImage.folderName)!
         case .summary:
             _icon = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Summarized Items")
