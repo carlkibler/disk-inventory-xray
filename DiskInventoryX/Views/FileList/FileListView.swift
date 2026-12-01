@@ -681,10 +681,6 @@ extension FileNode {
         switch type {
         case .regular:
             return nil
-        case .freeSpace:
-            return "Available space reported by macOS."
-        case .systemVolumes:
-            return "Separate macOS volumes that share this disk's space: virtual memory swap files, boot files, and downloaded updates. macOS manages them."
         case .unscannedSpace:
             return "Space in use that the scan could not attribute to a folder: folders macOS did not allow Disk Inventory X-Ray to read, local Time Machine snapshots, and the Recovery volume. With Full Disk Access, protected folders appear in the results."
         case .otherSpace:

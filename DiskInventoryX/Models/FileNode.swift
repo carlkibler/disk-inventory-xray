@@ -13,8 +13,6 @@ enum FileNodeType: Equatable {
     case regular
     case otherSpace
     case unscannedSpace
-    case systemVolumes
-    case freeSpace
     case summary
     case incompleteSummary
 }
@@ -81,10 +79,6 @@ class FileNode: Identifiable {
             _kindName = "Other Space"
         case .unscannedSpace:
             _kindName = "Not Scanned"
-        case .systemVolumes:
-            _kindName = "macOS Volumes"
-        case .freeSpace:
-            _kindName = "Free Space"
         case .summary:
             _kindName = "Summarized Items"
         case .incompleteSummary:
@@ -117,17 +111,11 @@ class FileNode: Identifiable {
         }
 
         switch type {
-        case .freeSpace:
-            _icon = NSImage(systemSymbolName: "externaldrive", accessibilityDescription: "Free Space")
-                ?? NSImage(named: NSImage.folderName)!
         case .otherSpace:
             _icon = NSImage(systemSymbolName: "questionmark.folder", accessibilityDescription: "Other Space")
                 ?? NSImage(named: NSImage.folderName)!
         case .unscannedSpace:
             _icon = NSImage(systemSymbolName: "lock.rectangle.stack", accessibilityDescription: "Not Scanned")
-                ?? NSImage(named: NSImage.folderName)!
-        case .systemVolumes:
-            _icon = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "macOS Volumes")
                 ?? NSImage(named: NSImage.folderName)!
         case .summary:
             _icon = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Summarized Items")

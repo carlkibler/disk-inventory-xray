@@ -13,6 +13,8 @@ class AppState: ObservableObject {
     // MARK: - Published Properties
 
     @Published var rootNode: FileNode?
+    /// Available capacity of the scanned volume, shown in the sidebar rather than the file list.
+    @Published var volumeFreeSpace: UInt64?
     @Published var zoomedNode: FileNode?
     @Published var selectedNode: FileNode?
     @Published var selectedNodes: Set<FileNode> = []
@@ -680,15 +682,15 @@ class AppState: ObservableObject {
         }.sorted { $0.totalSize > $1.totalSize }
     }
 
-    /// Rebuilds the Free Space and Other Space rows from the current scanned total. Safe to
+    /// Records free space and rebuilds the Other Space row from the current scanned total. Safe to
     /// call repeatedly as background sizes land.
     private func updateVolumeSpaceItems() {
         guard let root = rootNode, let url = scannedVolumeURL else { return }
 
-        root.children.removeAll { [.otherSpace, .unscannedSpace, .systemVolumes, .freeSpace].contains($0.type) }
+        root.children.removeAll { [.otherSpace, .unscannedSpace].contains($0.type) }
         defer { root.children.sort { $0.size > $1.size } }
 
-        guard showFreeSpace || showOtherSpace else { return }
+        volumeFreeSpace = nil
 
         do {
             // Only add volume space items when scanning a volume root
@@ -715,23 +717,7 @@ class AppState: ObservableObject {
             let scannedSize = root.size
             let totalSize = UInt64(totalCapacity)
             let freeSize = UInt64(availableCapacity)
-            var otherSize = unscannedSize(total: totalSize, free: freeSize, scanned: scannedSize)
-
-            if showOtherSpace && scanUsesAllocatedSize && url.path == "/",
-               let mounts = try? UsageMountTable.current() {
-                let volumeSize = min(otherSize, mounts.bytesOnUnscannedStartupVolumes())
-                if volumeSize > 0 {
-                    let volumesItem = FileNode(
-                        url: url.appendingPathComponent("<macOS Volumes>"),
-                        name: "macOS Swap, Boot, and Update Volumes",
-                        size: volumeSize,
-                        type: .systemVolumes
-                    )
-                    volumesItem.parent = root
-                    root.children.append(volumesItem)
-                    otherSize -= volumeSize
-                }
-            }
+            let otherSize = unscannedSize(total: totalSize, free: freeSize, scanned: scannedSize)
 
             if showOtherSpace && scanUsesAllocatedSize && otherSize > 0 {
                 let scanIsIncomplete = root.isSizeIncomplete
@@ -748,18 +734,7 @@ class AppState: ObservableObject {
                 root.children.append(otherItem)
             }
 
-            if showFreeSpace && freeSize > 0 {
-                let freeItem = FileNode(
-                    url: url.appendingPathComponent("<Free Space>"),
-                    name: "Free Space",
-                    isDirectory: false,
-                    isPackage: false,
-                    size: freeSize,
-                    type: .freeSpace
-                )
-                freeItem.parent = root
-                root.children.append(freeItem)
-            }
+            volumeFreeSpace = freeSize
 
         } catch {
             // Ignore volume info errors

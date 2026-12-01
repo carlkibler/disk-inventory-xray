@@ -33,6 +33,12 @@ struct SidebarView: View {
                         summaryValue(FileSizeFormatter.summaryString(from: root.size))
                     }
 
+                    if appState.showFreeSpace, let free = appState.volumeFreeSpace {
+                        LabeledContent("Free Space") {
+                            summaryValue(FileSizeFormatter.summaryString(from: free))
+                        }
+                    }
+
                     LabeledContent("File Types") {
                         summaryValue("\(appState.kindStatistics.count)")
                     }

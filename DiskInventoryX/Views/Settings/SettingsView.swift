@@ -59,7 +59,7 @@ struct GeneralSettingsTab: View {
 
             Section("Volume Display") {
                 Toggle("Show free space", isOn: $showFreeSpace)
-                    .help("Display free space on the volume in the treemap")
+                    .help("Show the volume's free space in the sidebar summary")
 
                 Toggle("Show other space", isOn: $showOtherSpace)
                     .help("Display space used by other files on the volume")

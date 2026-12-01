@@ -34,7 +34,6 @@ class FileKindColorAssigner {
     // Predefined colors for common types
     private let predefinedColors: [String: Color] = [
         "Folder": Color(red: 0.60, green: 0.60, blue: 0.60),
-        "Free Space": Color(red: 0.85, green: 0.85, blue: 0.85),
         "Other Space": Color(red: 0.70, green: 0.70, blue: 0.70),
         "Application": Color(red: 0.40, green: 0.60, blue: 1.00),
         "JPEG image": Color(red: 0.45, green: 0.80, blue: 0.45),
