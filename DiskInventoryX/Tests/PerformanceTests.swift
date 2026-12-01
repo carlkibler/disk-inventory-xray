@@ -124,6 +124,38 @@ final class ProgressiveUsageContractTests: XCTestCase {
         XCTAssertEqual(packageRoot?.children.map(\.entry.name).sorted(), ["Contents", "loose-file"])
     }
 
+    /// Opt-in timing of a real folder: `TEST_RUNNER_DIX_BENCH_PATH=~/dev ./run-tests.sh
+    /// -only-testing:DiskInventoryXTests/ProgressiveUsageContractTests/testBenchmarkScanOfChosenFolder`,
+    /// then read `$TMPDIR/dix-bench.log`.
+    func testBenchmarkScanOfChosenFolder() async throws {
+        guard let path = ProcessInfo.processInfo.environment["DIX_BENCH_PATH"] else {
+            throw XCTSkip("Set DIX_BENCH_PATH to time a scan.")
+        }
+        func recycledVnodes() -> Int {
+            var value = 0
+            var size = MemoryLayout<Int>.size
+            sysctlbyname("kern.num_recycledvnodes", &value, &size, nil, 0)
+            return value
+        }
+        let scanner = ProgressiveUsageScan(
+            url: URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true),
+            usePhysicalSize: true, showPackageContents: false, diagnosticsEnabled: false
+        )
+        let recycledBefore = recycledVnodes()
+        let start = ProcessInfo.processInfo.systemUptime
+        var last: UsageScanUpdate?
+        try await scanner.run { last = $0 }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let update = try XCTUnwrap(last)
+        let bytes = update.folders.map(\.folder.bytes).max() ?? 0
+        let result = "files=\(update.filesVisited) folders=\(update.directoriesVisited) bytes=\(bytes) "
+            + "seconds=\(String(format: "%.2f", elapsed)) vnodesRecycled=\(recycledVnodes() - recycledBefore)\n"
+        // xcodebuild hides test output, so the result goes where the caller can read it.
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent("dix-bench.log")
+        let existing = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        try (existing + result).write(to: log, atomically: true, encoding: .utf8)
+    }
+
     func testProgressEntryCountsNeverDecrease() async throws {
         for index in 0..<300 {
             try Data(repeating: 0, count: 16)

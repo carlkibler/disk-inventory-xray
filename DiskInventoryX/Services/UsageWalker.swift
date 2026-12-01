@@ -105,7 +105,6 @@ struct UsageWalker: Sendable {
     private let usePhysicalSize: Bool
     private let restrictToVolume: Bool
     private let showPackageContents: Bool
-    private let excludedHomeLibraryPaths: Set<String>
     private let allowedVolumeDevices: Set<dev_t>
     private let mountedChildren: [String: Set<String>]
     private let resolvedRootPath: String
@@ -150,13 +149,6 @@ struct UsageWalker: Sendable {
             }
         }
         self.mountedChildren = mountedChildren
-        let homeLibrary = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library", isDirectory: true)
-            .standardizedFileURL.path
-        self.excludedHomeLibraryPaths = [
-            homeLibrary,
-            "/System/Volumes/Data" + homeLibrary
-        ]
     }
 
     func readDirectoryChunk(
@@ -204,14 +196,8 @@ struct UsageWalker: Sendable {
             throw UsageWalkerError.changedDuringScan(directory.url)
         }
 
-        guard let stream = fdopendir(descriptor) else {
-            let error = errno
-            close(descriptor)
-            throw UsageWalkerError.cannotOpen(directory.url, error)
-        }
-
         return UsageDirectoryCursor(
-            stream: stream,
+            descriptor: descriptor,
             parent: directory,
             openedPath: openedPath,
             excludedChildNames: excludedChildNames(in: directory.path),
@@ -260,21 +246,7 @@ struct UsageWalker: Sendable {
             names.insert("Volumes")
         }
 
-        if excludedHomeLibraryPaths.contains(path) || Self.isUsersLibraryPath(path) {
-            names.formUnion(["CloudStorage", "Mobile Documents"])
-        }
         return names
-    }
-
-    private static func isUsersLibraryPath(_ path: String) -> Bool {
-        isAccountLibraryPath(path, usersPrefix: "/Users/")
-            || isAccountLibraryPath(path, usersPrefix: "/System/Volumes/Data/Users/")
-    }
-
-    private static func isAccountLibraryPath(_ path: String, usersPrefix: String) -> Bool {
-        guard path.hasPrefix(usersPrefix), path.hasSuffix("/Library") else { return false }
-        let accountName = path.dropFirst(usersPrefix.count).dropLast("/Library".count)
-        return !accountName.isEmpty && !accountName.contains("/")
     }
 
     private static func metadata(
@@ -335,9 +307,14 @@ struct UsageWalker: Sendable {
 
 /// A resumable directory listing. Each call is bounded by `maximumEntries`, so the
 /// scan scheduler can yield between chunks and move a user-opened folder to the front.
+///
+/// Entries and their metadata arrive together from `getattrlistbulk`, a few hundred per
+/// system call, instead of one `fstatat` per file.
 final class UsageDirectoryCursor: @unchecked Sendable {
+    private static let bufferSize = 64 * 1_024
+
     private let lock = NSLock()
-    private var stream: UnsafeMutablePointer<DIR>?
+    private var descriptor: Int32?
     private let parent: UsageEntry
     private let openedPath: String
     private let excludedChildNames: Set<String>
@@ -350,7 +327,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
     private var finished = false
 
     fileprivate init(
-        stream: UnsafeMutablePointer<DIR>,
+        descriptor: Int32,
         parent: UsageEntry,
         openedPath: String,
         excludedChildNames: Set<String>,
@@ -361,7 +338,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
         showPackageContents: Bool,
         showsChildRows: Bool
     ) {
-        self.stream = stream
+        self.descriptor = descriptor
         self.parent = parent
         self.openedPath = openedPath
         self.excludedChildNames = excludedChildNames
@@ -380,8 +357,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
     func close() {
         lock.lock()
         defer { lock.unlock() }
-        guard let stream else { return }
-        finish(stream)
+        finish()
     }
 
     fileprivate func read(maximumEntries: Int) -> UsageChunk {
@@ -391,7 +367,7 @@ final class UsageDirectoryCursor: @unchecked Sendable {
         guard maximumEntries > 0 else {
             return UsageChunk(entries: [], hiddenFileBytes: 0, metrics: UsageWalkMetrics(), isFinished: finished)
         }
-        guard let stream, !finished else {
+        guard let descriptor, !finished else {
             return UsageChunk(entries: [], hiddenFileBytes: 0, metrics: UsageWalkMetrics(), isFinished: true)
         }
 
@@ -400,120 +376,143 @@ final class UsageDirectoryCursor: @unchecked Sendable {
         var hiddenFileBytes: UInt64 = 0
         var metrics = UsageWalkMetrics()
         var attempts = 0
-        let descriptor = dirfd(stream)
         let childPathPrefix = parent.path == "/" ? "/" : parent.path + "/"
         let openedPathPrefix = openedPath == "/" ? "/" : openedPath + "/"
 
+        var request = attrlist()
+        request.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_ERROR)
+            | attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE)
+            | attrgroup_t(ATTR_CMN_MODTIME) | attrgroup_t(ATTR_CMN_FNDRINFO) | attrgroup_t(ATTR_CMN_FLAGS)
+            | attrgroup_t(ATTR_CMN_FILEID)
+        let sizeAttribute = usePhysicalSize ? ATTR_FILE_ALLOCSIZE : ATTR_FILE_DATALENGTH
+        request.fileattr = attrgroup_t(sizeAttribute)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+
+        // A system call returns as many entries as fit, so a chunk can run slightly long.
         while attempts < maximumEntries {
-            errno = 0
-            guard let directoryEntry = readdir(stream) else {
-                if errno == EDEADLK {
-                    metrics.skippedCloudDirectories += 1
-                } else if errno != 0 {
-                    metrics.failures += 1
+            let count = getattrlistbulk(descriptor, &request, buffer, Self.bufferSize, 0)
+            guard count > 0 else {
+                if count < 0 {
+                    if errno == EDEADLK { metrics.skippedCloudDirectories += 1 } else { metrics.failures += 1 }
                 }
-                finish(stream)
+                finish()
                 break
             }
 
-            let nameLength = Int(directoryEntry.pointee.d_namlen)
-            attempts += 1
-            guard nameLength > 0, nameLength < Int(MAXPATHLEN) else {
-                metrics.failures += 1
-                continue
-            }
-            let name = withUnsafePointer(to: &directoryEntry.pointee.d_name) { pointer in
-                String(bytes: UnsafeRawBufferPointer(start: pointer, count: nameLength), encoding: .utf8)
-            }
-            guard let name else {
-                metrics.failures += 1
-                continue
-            }
-            guard name != ".", name != ".." else { continue }
-            metrics.entries += 1
-            guard !excludedChildNames.contains(name) else {
-                metrics.skippedScopeEntries += 1
-                continue
-            }
-            guard !mountedChildNames.contains(name) else {
-                metrics.skippedVolumeEntries += 1
-                continue
-            }
-            var item = stat()
-            guard fstatat(descriptor, name, &item, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno == EDEADLK {
-                    metrics.skippedCloudDirectories += 1
-                } else {
+            var record = UnsafeRawPointer(buffer)
+            for _ in 0..<count {
+                attempts += 1
+                var field = record + MemoryLayout<UInt32>.size
+                record += Int(record.loadUnaligned(as: UInt32.self))
+                func next<T>(_ type: T.Type) -> T {
+                    defer { field += MemoryLayout<T>.size }
+                    return field.loadUnaligned(as: type)
+                }
+
+                // Attributes follow in a fixed order, and only the returned ones are present.
+                let returned = next(attribute_set_t.self)
+                func has(_ attribute: Int32) -> Bool { returned.commonattr & attrgroup_t(attribute) != 0 }
+                let error = has(ATTR_CMN_ERROR) ? next(UInt32.self) : 0
+                var name: String?
+                if has(ATTR_CMN_NAME) {
+                    let reference = field.loadUnaligned(as: attrreference_t.self)
+                    let length = Int(reference.attr_length) - 1
+                    if length > 0, length < Int(MAXPATHLEN) {
+                        let bytes = UnsafeRawBufferPointer(start: field + Int(reference.attr_dataoffset), count: length)
+                        name = String(bytes: bytes, encoding: .utf8)
+                    }
+                    field += MemoryLayout<attrreference_t>.size
+                }
+                guard let name else {
                     metrics.failures += 1
-                }
-                continue
-            }
-
-            if restrictToVolume && !allowedVolumeDevices.contains(item.st_dev) {
-                metrics.skippedVolumeEntries += 1
-                continue
-            }
-
-            let isDirectory = (item.st_mode & S_IFMT) == S_IFDIR
-            let isDataless = item.st_flags & UInt32(SF_DATALESS) != 0
-            let bytes: UInt64
-            if isDirectory {
-                bytes = 0
-                metrics.directories += 1
-                if isDataless {
-                    metrics.skippedCloudDirectories += 1
-                    if !showsChildRows { continue }
-                }
-            } else {
-                bytes = usePhysicalSize ? Self.allocatedBytes(item.st_blocks) : UInt64(max(0, item.st_size))
-                metrics.files += 1
-                if !showsChildRows {
-                    let (sum, overflow) = hiddenFileBytes.addingReportingOverflow(bytes)
-                    hiddenFileBytes = overflow ? .max : sum
                     continue
                 }
-            }
+                metrics.entries += 1
+                guard !excludedChildNames.contains(name) else {
+                    metrics.skippedScopeEntries += 1
+                    continue
+                }
+                guard !mountedChildNames.contains(name) else {
+                    metrics.skippedVolumeEntries += 1
+                    continue
+                }
+                guard error == 0, has(ATTR_CMN_DEVID), has(ATTR_CMN_OBJTYPE), has(ATTR_CMN_FILEID) else {
+                    if error == UInt32(EDEADLK) { metrics.skippedCloudDirectories += 1 } else { metrics.failures += 1 }
+                    continue
+                }
+                let device = next(dev_t.self)
+                let isDirectory = next(fsobj_type_t.self) == VDIR.rawValue
+                let modified = has(ATTR_CMN_MODTIME) ? next(timespec.self) : timespec()
+                var hasBundleBit = false
+                if has(ATTR_CMN_FNDRINFO) {
+                    // Finder flags are big-endian, after the eight bytes of window bounds.
+                    hasBundleBit = UInt16(bigEndian: (field + 8).loadUnaligned(as: UInt16.self)) & 0x2000 != 0
+                    field += 32
+                }
+                let isDataless = has(ATTR_CMN_FLAGS) && next(UInt32.self) & UInt32(SF_DATALESS) != 0
+                let inode = next(UInt64.self)
 
-            let path = childPathPrefix + name
-            let isPackage: Bool
-            if showsChildRows && isDirectory && !isDataless {
-                let childURL = URL(fileURLWithPath: openedPath == parent.path ? path : openedPathPrefix + name,
-                                   isDirectory: true)
-                isPackage = (try? childURL.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
-            } else {
-                isPackage = false
-            }
+                if restrictToVolume && !allowedVolumeDevices.contains(device) {
+                    metrics.skippedVolumeEntries += 1
+                    continue
+                }
 
-            entries.append(UsageEntry(
-                path: path,
-                name: name,
-                isDirectory: isDirectory,
-                isPackage: isPackage,
-                canInspect: showsChildRows && isDirectory && !isDataless && (!isPackage || showPackageContents),
-                canMeasure: isDirectory && !isDataless,
-                isDataless: isDataless,
-                bytes: bytes,
-                modificationDate: Date(timeIntervalSince1970: TimeInterval(item.st_mtimespec.tv_sec) + TimeInterval(item.st_mtimespec.tv_nsec) / 1_000_000_000),
-                device: item.st_dev,
-                inode: item.st_ino
-            ))
+                let bytes: UInt64
+                if isDirectory {
+                    bytes = 0
+                    metrics.directories += 1
+                    if isDataless {
+                        metrics.skippedCloudDirectories += 1
+                        if !showsChildRows { continue }
+                    }
+                } else {
+                    bytes = returned.fileattr & attrgroup_t(sizeAttribute) != 0 ? UInt64(max(0, next(off_t.self))) : 0
+                    metrics.files += 1
+                    if !showsChildRows {
+                        let (sum, overflow) = hiddenFileBytes.addingReportingOverflow(bytes)
+                        hiddenFileBytes = overflow ? .max : sum
+                        continue
+                    }
+                }
+
+                let path = childPathPrefix + name
+                let isPackage: Bool
+                // A folder is a package through its extension or its bundle bit, so one with
+                // neither skips the per-folder lookup.
+                if showsChildRows && isDirectory && !isDataless && (hasBundleBit || name.dropFirst().contains(".")) {
+                    let childURL = URL(fileURLWithPath: openedPath == parent.path ? path : openedPathPrefix + name,
+                                       isDirectory: true)
+                    isPackage = (try? childURL.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
+                } else {
+                    isPackage = false
+                }
+
+                entries.append(UsageEntry(
+                    path: path,
+                    name: name,
+                    isDirectory: isDirectory,
+                    isPackage: isPackage,
+                    canInspect: showsChildRows && isDirectory && !isDataless && (!isPackage || showPackageContents),
+                    canMeasure: isDirectory && !isDataless,
+                    isDataless: isDataless,
+                    bytes: bytes,
+                    modificationDate: Date(timeIntervalSince1970: TimeInterval(modified.tv_sec) + TimeInterval(modified.tv_nsec) / 1_000_000_000),
+                    device: device,
+                    inode: ino_t(inode)
+                ))
+            }
         }
 
         return UsageChunk(entries: entries, hiddenFileBytes: hiddenFileBytes, metrics: metrics, isFinished: finished)
     }
 
-    private func finish(_ stream: UnsafeMutablePointer<DIR>) {
-        closedir(stream)
-        self.stream = nil
+    private func finish() {
+        if let descriptor { Darwin.close(descriptor) }
+        descriptor = nil
         finished = true
     }
-
-    private static func allocatedBytes(_ blockCount: blkcnt_t) -> UInt64 {
-        let blocks = UInt64(max(0, blockCount))
-        let bytes = blocks.multipliedReportingOverflow(by: UInt64(Darwin512ByteBlocks))
-        return bytes.overflow ? UInt64.max : bytes.partialValue
-    }
-
 }
 
 private let Darwin512ByteBlocks = 512
