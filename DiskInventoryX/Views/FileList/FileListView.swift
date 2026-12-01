@@ -376,7 +376,12 @@ struct FileRow: View {
 
             Spacer()
 
-            if node.isSizeIncomplete || node.isScanExcluded {
+            if node.measuredEntry?.isDataless == true {
+                Image(systemName: "icloud")
+                    .foregroundStyle(.secondary)
+                    .help(node.isDirectory ? "Online only. Contents were skipped." : "Online only. Size is based on available metadata.")
+                    .accessibilityLabel("Online only")
+            } else if node.isSizeIncomplete || node.isScanExcluded {
                 Image(systemName: node.isScanExcluded ? "externaldrive.badge.exclamationmark" : "exclamationmark.triangle")
                     .foregroundStyle(.orange)
                     .help(node.isScanExcluded ? "Some locations were skipped" : "Some contents could not be measured")
@@ -411,6 +416,7 @@ struct FileRow: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .frame(width: 70, alignment: .trailing)
+                .help(sizeHelp)
 
             // Size bar
             SizeBar(
@@ -434,6 +440,19 @@ struct FileRow: View {
                     appState.moveToTrash(node)
                 } : nil
             )
+        }
+    }
+
+    private var sizeHelp: String {
+        switch node.type {
+        case .freeSpace:
+            return "Available space reported by macOS."
+        case .otherSpace, .unscannedSpace:
+            return "Volume usage outside the measured results."
+        default:
+            return appState.scanUsesAllocatedSize
+                ? "Allocated size attributed to this item. Shared data can reduce the space recovered from deletion."
+                : "Logical size before filesystem allocation, compression, or sharing."
         }
     }
 }

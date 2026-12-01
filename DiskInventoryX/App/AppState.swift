@@ -55,7 +55,7 @@ class AppState: ObservableObject {
     private var nodesByPath: [String: FileNode] = [:]
     private var deferredMeasurements: [FileNode: UsageScanRow] = [:]
     private var scannedVolumeURL: URL?
-    private var scanUsesAllocatedSize = true
+    private(set) var scanUsesAllocatedSize = true
     private var scanShowsPackageContents = false
     private var colorAssigner = FileKindColorAssigner()
 
@@ -469,9 +469,10 @@ class AppState: ObservableObject {
             return
         }
 
-        // The Trash is reversible, so a single ordinary item goes straight there. Ask only
-        // for a batch, or for folders whose loss is hard to notice until something breaks.
-        if nodes.count == 1, !needsTrashConfirmation(nodes[0].url, isDirectory: nodes[0].isDirectory) {
+        // Confirm batches, online-only items, and folders whose loss may only
+        // become apparent when another application needs them.
+        if nodes.count == 1, nodes[0].measuredEntry?.isDataless != true,
+           !needsTrashConfirmation(nodes[0].url, isDirectory: nodes[0].isDirectory) {
             performMoveToTrash(nodes)
             return
         }

@@ -38,7 +38,7 @@ struct ContentView: View {
             Text(appState.trashProtectionMessage ?? "")
         }
         .sheet(isPresented: .constant(!appState.pendingTrashNodes.isEmpty)) {
-            TrashConfirmationView(nodes: appState.pendingTrashNodes) {
+            TrashConfirmationView(nodes: appState.pendingTrashNodes, usesAllocatedSize: appState.scanUsesAllocatedSize) {
                 appState.cancelMoveToTrash()
             } confirm: {
                 appState.confirmMoveToTrash()
@@ -121,6 +121,7 @@ struct ContentView: View {
 
 private struct TrashConfirmationView: View {
     let nodes: [FileNode]
+    let usesAllocatedSize: Bool
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -129,8 +130,15 @@ private struct TrashConfirmationView: View {
             Text("Move \(nodes.count == 1 ? "This Item" : "\(nodes.count) Items") to Trash?")
                 .font(.title2.weight(.semibold))
 
-            Text("The selected items will be moved to the Trash.")
+            Text("Space can be reclaimed after the Trash is emptied. Shared data and snapshots can reduce the space recovered.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
+
+            if nodes.contains(where: { $0.measuredEntry?.isDataless == true }) {
+                Text("Moving an online-only item to the Trash may also remove it from cloud storage and synced devices.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
 
             Table(nodes) {
                 TableColumn("Item") { node in
@@ -138,11 +146,11 @@ private struct TrashConfirmationView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                TableColumn("Size") { node in
+                TableColumn(usesAllocatedSize ? "Allocated Size" : "Logical Size") { node in
                     Text(FileSizeFormatter.string(from: node.size))
                         .monospacedDigit()
                 }
-                .width(90)
+                .width(108)
             }
             .frame(minHeight: 220)
 
@@ -155,7 +163,7 @@ private struct TrashConfirmationView: View {
             }
         }
         .padding(24)
-        .frame(width: 600, height: 360)
+        .frame(width: 600)
         .interactiveDismissDisabled()
     }
 }

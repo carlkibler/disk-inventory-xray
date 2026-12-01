@@ -3,6 +3,7 @@
 //  DiskInventoryXTests
 //
 
+import Darwin
 import XCTest
 @testable import DiskInventoryX
 
@@ -47,9 +48,10 @@ final class ProgressiveUsageContractTests: XCTestCase {
 
     func testPackageContentsAreCountedWhenHiddenAndVisibleWhenEnabled() async throws {
         let package = temporaryDirectory.appendingPathComponent("Example.app", isDirectory: true)
-        let contents = package.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let contents = package.appendingPathComponent("Contents/Resources/Deep", isDirectory: true)
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
         try Data(repeating: 2, count: 37).write(to: contents.appendingPathComponent("payload"))
+        try Data(repeating: 3, count: 11).write(to: package.appendingPathComponent("loose-file"))
 
         let hiddenScanner = ProgressiveUsageScan(
             url: temporaryDirectory,
@@ -67,8 +69,13 @@ final class ProgressiveUsageContractTests: XCTestCase {
         let hiddenRoot = try XCTUnwrap(hiddenSnapshots[temporaryDirectory.path])
         let hiddenPackage = try XCTUnwrap(hiddenRoot.children.first { $0.entry.url.path == package.path })
         XCTAssertTrue(hiddenPackage.entry.isPackage)
-        XCTAssertEqual(hiddenPackage.bytes, 37)
+        XCTAssertEqual(hiddenPackage.bytes, 48)
         XCTAssertFalse(hiddenPackage.entry.canInspect)
+        do {
+            try await hiddenScanner.inspect(contents) { _ in }
+            XCTFail("A hidden bundle directory should not have a cached breakdown")
+        } catch UsageScanError.folderUnavailable {
+        }
 
         let visibleScanner = ProgressiveUsageScan(
             url: temporaryDirectory,
@@ -85,8 +92,9 @@ final class ProgressiveUsageContractTests: XCTestCase {
         XCTAssertTrue(visibleFinished)
         let visibleRoot = try XCTUnwrap(visibleSnapshots[temporaryDirectory.path])
         let visiblePackage = try XCTUnwrap(visibleRoot.children.first { $0.entry.url.path == package.path })
-        XCTAssertEqual(visiblePackage.bytes, 37)
+        XCTAssertEqual(visiblePackage.bytes, 48)
         XCTAssertTrue(visiblePackage.entry.canInspect)
+        XCTAssertEqual(hiddenPackage.bytes, visiblePackage.bytes)
 
         var inspectedSnapshots: [String: UsageFolderSnapshot] = [:]
         var inspectionFinished = false
@@ -96,7 +104,24 @@ final class ProgressiveUsageContractTests: XCTestCase {
         }
         XCTAssertTrue(inspectionFinished)
         let packageContents = try XCTUnwrap(inspectedSnapshots[package.path])
-        XCTAssertEqual(packageContents.children.first?.entry.name, "Contents")
+        XCTAssertEqual(packageContents.children.map(\.entry.name).sorted(), ["Contents", "loose-file"])
+        XCTAssertEqual(packageContents.children.reduce(UInt64.zero) { $0 + $1.bytes }, visiblePackage.bytes)
+        try await visibleScanner.inspect(contents) { update in
+            XCTAssertEqual(update.folders.first?.children.first?.entry.name, "payload")
+        }
+
+        let packageRootScanner = ProgressiveUsageScan(
+            url: package,
+            usePhysicalSize: false,
+            showPackageContents: false,
+            diagnosticsEnabled: false
+        )
+        var packageRoot: UsageFolderSnapshot?
+        try await packageRootScanner.run { update in
+            packageRoot = update.folders.first { $0.url.path == package.path }
+        }
+        XCTAssertEqual(packageRoot?.folder.bytes, visiblePackage.bytes)
+        XCTAssertEqual(packageRoot?.children.map(\.entry.name).sorted(), ["Contents", "loose-file"])
     }
 
     func testProgressEntryCountsNeverDecrease() async throws {
@@ -129,15 +154,88 @@ final class ProgressiveUsageContractTests: XCTestCase {
             usePhysicalSize: false,
             restrictToVolume: true
         )
-        let cursor = try walker.makeCursor(for: walker.root)
+        let (cursor, chunk, _) = try walker.readDirectoryChunk(for: walker.root, maximumEntries: 1_024)
         defer { cursor.close() }
-
-        let chunk = try cursor.next(maximumEntries: 1_024)
         let excludedNames: Set<String> = [
             "Network", "Volumes", ".file", ".nofollow", ".resolve", ".vol"
         ]
         XCTAssertTrue(Set(chunk.entries.map(\.name)).isDisjoint(with: excludedNames))
         XCTAssertGreaterThan(chunk.metrics.skippedScopeEntries, 0)
+    }
+
+    func testVolumePolicyUsesDeepestMountAndSkipsNestedMountsByName() {
+        let mounts = UsageMountTable(mounts: [
+            .init(path: "/", type: "apfs", isLocal: true),
+            .init(path: "/Volumes/Work", type: "exfat", isLocal: true),
+            .init(path: "/Volumes/Work/Share", type: "smbfs", isLocal: false),
+            .init(path: "/Volumes/Work/Cloud", type: "macfuse", isLocal: true),
+            .init(path: "/Volumes/Work/Local", type: "apfs", isLocal: true)
+        ])
+        XCTAssertTrue(mounts.allowsScan(at: "/Volumes/Work/Folder"))
+        XCTAssertTrue(mounts.allowsScan(at: "/Volumes/Work/Share-old"))
+        XCTAssertFalse(mounts.allowsScan(at: "/Volumes/Work/Share/Folder"))
+        XCTAssertFalse(mounts.allowsScan(at: "/Volumes/Work/Cloud"))
+        XCTAssertEqual(mounts.childrenToSkip(under: "/Volumes/Work", restrictToVolume: true),
+                       ["/Volumes/Work": ["Share", "Cloud", "Local"]])
+        XCTAssertEqual(mounts.childrenToSkip(under: "/Volumes/Work", restrictToVolume: false),
+                       ["/Volumes/Work": ["Share", "Cloud"]])
+    }
+
+    func testVolumePolicyChecksIntermediateSymlinkBeforeOpeningItsTarget() throws {
+        let path = try XCTUnwrap(realpath(temporaryDirectory.path, nil))
+        defer { free(path) }
+        let root = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        let remote = root.appendingPathComponent("network-share", isDirectory: true)
+        let alias = root.appendingPathComponent("alias", isDirectory: true)
+        // The target does not exist. A premature lookup would report ENOENT
+        // instead of rejecting the simulated mount before touching it.
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: remote)
+        let mounts = UsageMountTable(mounts: [
+            .init(path: "/", type: "apfs", isLocal: true),
+            .init(path: remote.path, type: "smbfs", isLocal: false)
+        ])
+        XCTAssertThrowsError(try mounts.checkedRootPath(alias.appendingPathComponent("folder"))) { error in
+            guard case UsageWalkerError.unsupportedVolume(let rejected) = error else {
+                return XCTFail("Expected the mount to be rejected, got \(error)")
+            }
+            XCTAssertEqual(rejected.path, remote.path)
+        }
+    }
+
+    func testCloudPolicyIsActiveDuringReadsAndRestoredAfterAnError() throws {
+        struct TestError: Error {}
+        let type = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let scope = IOPOL_SCOPE_THREAD
+        let before = getiopolicy_np(type, scope)
+        XCTAssertGreaterThanOrEqual(before, 0)
+        XCTAssertThrowsError(try UsageWalker.withoutDownloading {
+            XCTAssertEqual(getiopolicy_np(type, scope), IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+            throw TestError()
+        }) { XCTAssertTrue($0 is TestError) }
+        XCTAssertEqual(getiopolicy_np(type, scope), before)
+    }
+
+    func testSparseDiskImageUsesAllocatedBlocksInPhysicalMode() throws {
+        let image = temporaryDirectory.appendingPathComponent("disk.img")
+        try Data([1]).write(to: image)
+        let file = try FileHandle(forWritingTo: image)
+        let logical: UInt64 = 64 << 20
+        try file.truncate(atOffset: logical)
+        try file.synchronize()
+        try file.close()
+
+        func size(usePhysicalSize: Bool) throws -> UInt64 {
+            let walker = try UsageWalker(
+                root: temporaryDirectory, usePhysicalSize: usePhysicalSize, restrictToVolume: true
+            )
+            let (cursor, chunk, _) = try walker.readDirectoryChunk(for: walker.root, maximumEntries: 128)
+            defer { cursor.close() }
+            return try XCTUnwrap(chunk.entries.first { $0.name == "disk.img" }).bytes
+        }
+        XCTAssertEqual(try size(usePhysicalSize: false), logical)
+        let allocated = try size(usePhysicalSize: true)
+        XCTAssertGreaterThan(allocated, 0)
+        XCTAssertLessThan(allocated, logical)
     }
 }
 

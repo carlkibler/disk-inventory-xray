@@ -16,16 +16,25 @@ largest children. This works for build directories and dependency caches too.
 After a scan, the app reuses recent large-folder breakdowns and reads any missing
 breakdown on demand.
 
-The scanner reads filesystem metadata in bounded chunks. Each path contributes once
-to its parent. The file list retains the largest 500 entries in each folder and rolls
+The scanner reads filesystem metadata in bounded chunks and can read separate
+directories in parallel. It uses up to two readers on Macs with 8 GiB of RAM or
+less or six active CPU cores or fewer, and up to four on larger Macs. With two
+active cores or fewer it uses one reader. Each path contributes once to its parent.
+The file list retains the largest 500 entries in each folder and rolls
 the rest into an Other items row. Partial results, read failures, and locations outside
 the scan scope are labeled. Allocated size is attributed to each path, so hard links
 can appear under multiple names and shared filesystem blocks can make the reclaimable
 space differ from the displayed size.
 
+Scans stay on the selected supported local volume. Choose an external disk
+separately to scan it. Cloud placeholders are left offline, and an online-only
+folder is marked skipped instead of being downloaded. A cloud file's logical size
+can include data stored remotely.
+
 Enable scan diagnostics in Settings before starting a scan to get a copyable local
-report. It includes time to first results, the slowest directory chunk, and counts
-of visited and skipped entries. The report omits paths and filenames.
+report. It includes time to first results, the worker limit and largest batch,
+the slowest directory chunk, and counts of visited and skipped entries, including
+cloud locations left offline. The report omits paths and filenames.
 
 ## Scanner verification
 

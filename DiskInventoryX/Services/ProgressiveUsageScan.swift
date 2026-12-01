@@ -5,6 +5,7 @@
 //  Bounded, incremental scan scheduling and user-facing folder snapshots.
 //
 
+import Darwin
 import Foundation
 
 enum UsageCoverage: Sendable, Equatable {
@@ -38,6 +39,8 @@ struct UsageScanUpdate: Sendable {
 }
 
 struct UsageScanDiagnostics: Sendable {
+    let workerLimit: Int
+    let peakBatchSize: Int
     let elapsedSeconds: TimeInterval
     let timeToFirstRows: TimeInterval?
     let entriesVisited: Int
@@ -45,6 +48,7 @@ struct UsageScanDiagnostics: Sendable {
     let metadataFailures: Int
     let skippedVolumeEntries: Int
     let skippedScopeEntries: Int
+    let skippedCloudDirectories: Int
     let revisitedDirectories: Int
     let largestFolderBytes: UInt64
     let timeToFirstSizedChild: TimeInterval?
@@ -55,12 +59,15 @@ struct UsageScanDiagnostics: Sendable {
         return """
         Disk Inventory X-Ray scan diagnostics
         Elapsed: \(String(format: "%.3f s", elapsedSeconds))
+        Directory worker limit: \(workerLimit)
+        Largest directory batch: \(peakBatchSize)
         Time to first rows: \(firstRows)
         Entries visited: \(entriesVisited)
         Directories visited: \(directoriesVisited)
         Metadata failures: \(metadataFailures)
         Entries outside selected volume: \(skippedVolumeEntries)
         Entries excluded by scan scope: \(skippedScopeEntries)
+        Cloud locations left offline: \(skippedCloudDirectories)
         Directories revisited: \(revisitedDirectories)
         Time to first sized child: \(timeToFirstSizedChild.map { String(format: "%.3f s", $0) } ?? "none")
         Slowest directory chunk: \(String(format: "%.3f s", slowestChunkSeconds))
@@ -82,6 +89,7 @@ actor ProgressiveUsageScan {
     private let usePhysicalSize: Bool
     private let showPackageContents: Bool
     private let diagnosticsEnabled: Bool
+    private let workerLimit: Int
 
     private var active: [String: Folder] = [:]
     private var work: [String] = []
@@ -89,6 +97,7 @@ actor ProgressiveUsageScan {
     private var smallestCachedFolder: (path: String, bytes: UInt64)?
     private var completedRoot: UsageFolderSnapshot?
     private var watched: Set<String> = []
+    private var publishedWatchedRows: Set<String> = []
     private var dirty: Set<String> = []
     private var focusPath: String?
     private var pinnedPath: String?
@@ -102,21 +111,36 @@ actor ProgressiveUsageScan {
     private var firstRowsAt: TimeInterval?
     private var firstSizedChildAt: TimeInterval?
     private var slowestChunkSeconds: TimeInterval = 0
+    private var peakBatchSize = 0
     private var lastPublishedAt: TimeInterval = 0
     private var lastYieldAt: TimeInterval = 0
 
-    init(url: URL, usePhysicalSize: Bool, showPackageContents: Bool, diagnosticsEnabled: Bool) {
+    init(
+        url: URL, usePhysicalSize: Bool, showPackageContents: Bool, diagnosticsEnabled: Bool,
+        workerLimit: Int? = nil
+    ) {
         rootURL = url.standardizedFileURL
         rootPath = rootURL.path
         self.usePhysicalSize = usePhysicalSize
         self.showPackageContents = showPackageContents
         self.diagnosticsEnabled = diagnosticsEnabled
+        let machine = ProcessInfo.processInfo
+        self.workerLimit = min(4, max(1, workerLimit ?? Self.recommendedWorkerLimit(
+            activeProcessorCount: machine.activeProcessorCount, physicalMemory: machine.physicalMemory
+        )))
+    }
+
+    nonisolated static func recommendedWorkerLimit(activeProcessorCount: Int, physicalMemory: UInt64) -> Int {
+        if activeProcessorCount <= 2 { return 1 }
+        if activeProcessorCount <= 6 || physicalMemory <= 8 * 1_024 * 1_024 * 1_024 { return 2 }
+        return 4
     }
 
     @discardableResult
     func prioritize(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
-        guard running, !work.isEmpty, Self.isWithin(path, folder: rootPath) else { return false }
+        // Work can be active even when all queued directories are in the current batch.
+        guard running, !active.isEmpty, Self.isWithin(path, folder: rootPath) else { return false }
         pinnedPath = path
         pinnedRows.removeAll(keepingCapacity: true)
         var parentPath = url.deletingLastPathComponent().path
@@ -144,7 +168,7 @@ actor ProgressiveUsageScan {
         cancelled = true
     }
 
-    func run(onUpdate: @escaping @MainActor @Sendable (UsageScanUpdate) -> Void) async throws {
+    func run(onUpdate: @escaping @MainActor @Sendable (UsageScanUpdate) async -> Void) async throws {
         guard !running, completedRoot == nil else { throw UsageScanError.alreadyRunning }
         running = true
         cancelled = false
@@ -165,13 +189,31 @@ actor ProgressiveUsageScan {
         active[rootPath] = root
         work.append(rootPath)
 
-        while let path = takeWork() {
+        while !work.isEmpty {
             try checkCancellation()
-            guard let folder = active[path] else { continue }
-            processChunk(folder, walker: walker)
+            let folders = takeBatch()
+            let requests = folders.map { ChunkRequest(entry: $0.entry, cursor: $0.cursor) }
+            let reads = await readBatch(requests, walker: walker)
+            try checkCancellation()
+            peakBatchSize = max(peakBatchSize, requests.count)
+            var hasFirstRows = false
+            for (folder, read) in zip(folders, reads) {
+                switch read {
+                case .success(let read):
+                    if folder.cursor == nil {
+                        folder.cursor = read.cursor
+                        openCursors += 1
+                    }
+                    slowestChunkSeconds = max(slowestChunkSeconds, read.elapsed)
+                    applyChunk(read.chunk, to: folder)
+                case .cloudExcluded:
+                    markListingUnavailable(folder, cloudExcluded: true)
+                case .failure:
+                    markListingUnavailable(folder)
+                }
+                hasFirstRows = hasFirstRows || needsFirstRows(for: folder)
+            }
             let now = ProcessInfo.processInfo.systemUptime
-            let hasFirstRows = firstRowsAt == nil && path == rootPath
-                && (folder.entryCount > 0 || folder.listingFinished)
             if hasFirstRows || now - lastPublishedAt >= 0.10 {
                 await publish(onUpdate, at: now, finished: false)
             }
@@ -202,40 +244,71 @@ actor ProgressiveUsageScan {
         await onUpdate(makeUpdate(folders: [snapshot], at: now, finished: true))
     }
 
-    private func processChunk(_ folder: Folder, walker: UsageWalker) {
-        if folder.cursor == nil {
-            do {
-                guard openCursors < Self.cursorLimit else {
-                    markListingFailure(folder)
-                    return
-                }
-                folder.cursor = try walker.makeCursor(for: folder.entry)
-                openCursors += 1
-            } catch {
-                markListingFailure(folder)
-                return
-            }
+    private struct ChunkRequest: Sendable {
+        let entry: UsageEntry
+        let cursor: UsageDirectoryCursor?
+    }
+
+    private struct ChunkRead: Sendable {
+        let cursor: UsageDirectoryCursor
+        let chunk: UsageChunk
+        let elapsed: TimeInterval
+    }
+
+    private enum ChunkReadResult: Sendable {
+        case success(ChunkRead)
+        case cloudExcluded
+        case failure
+    }
+
+    private func readBatch(_ requests: [ChunkRequest], walker: UsageWalker) async -> [ChunkReadResult] {
+        guard let first = requests.first else { return [] }
+        let timed = diagnosticsEnabled
+        if requests.count == 1 {
+            return [Self.readChunk(first, walker: walker, timed: timed)]
         }
 
-        let start = diagnosticsEnabled ? ProcessInfo.processInfo.systemUptime : 0
-        let chunk: UsageChunk
+        // Each task owns one cursor for this batch. Only the scanner actor can
+        // schedule more reads or change totals, coverage, and row rankings.
+        return await withTaskGroup(of: (Int, ChunkReadResult).self) { group in
+            for (index, request) in requests.enumerated() {
+                group.addTask {
+                    (index, Self.readChunk(request, walker: walker, timed: timed))
+                }
+            }
+            var reads = [ChunkReadResult](repeating: .failure, count: requests.count)
+            for await (index, read) in group { reads[index] = read }
+            return reads
+        }
+    }
+
+    private nonisolated static func readChunk(
+        _ request: ChunkRequest, walker: UsageWalker, timed: Bool
+    ) -> ChunkReadResult {
+        guard !Task.isCancelled else { return .failure }
         do {
-            chunk = try folder.cursor!.next(maximumEntries: Self.entriesPerChunk)
+            let read = try walker.readDirectoryChunk(
+                for: request.entry, continuing: request.cursor, maximumEntries: entriesPerChunk, timed: timed
+            )
+            return .success(ChunkRead(cursor: read.cursor, chunk: read.chunk, elapsed: read.elapsed))
+        } catch UsageWalkerError.cloudFolder {
+            return .cloudExcluded
+        } catch UsageWalkerError.cannotOpen(_, let code) where code == EDEADLK {
+            return .cloudExcluded
         } catch {
-            markListingFailure(folder)
-            return
+            return .failure
         }
-        if diagnosticsEnabled {
-            slowestChunkSeconds = max(slowestChunkSeconds, ProcessInfo.processInfo.systemUptime - start)
-        }
+    }
+
+    private func applyChunk(_ chunk: UsageChunk, to folder: Folder) {
         metrics.add(chunk.metrics)
         folder.hasFailure = folder.hasFailure || chunk.metrics.failures > 0
         folder.hasExcludedContent = folder.hasExcludedContent
             || chunk.metrics.skippedScopeEntries > 0 || chunk.metrics.skippedVolumeEntries > 0
+            || chunk.metrics.skippedCloudDirectories > 0
 
-        var bytes: UInt64 = 0
+        var bytes = chunk.hiddenFileBytes
         var children: [UsageEntry] = []
-        let retainsRows = showPackageContents || !folder.entry.isPackage || folder.entry.path == rootPath
         for entry in chunk.entries {
             folder.entryCount += 1
             if entry.canMeasure {
@@ -245,9 +318,8 @@ actor ProgressiveUsageScan {
                 children.append(entry)
             } else {
                 bytes = Self.add(bytes, entry.bytes)
-                if retainsRows {
-                    folder.ranking.add(UsageScanRow(entry: entry, bytes: entry.bytes, coverage: .complete))
-                }
+                let coverage: UsageCoverage = entry.isDirectory && entry.isDataless ? .excluded : .complete
+                folder.ranking.add(UsageScanRow(entry: entry, bytes: entry.bytes, coverage: coverage))
             }
         }
         propagate(bytes, from: folder)
@@ -278,9 +350,37 @@ actor ProgressiveUsageScan {
         }
     }
 
-    private func takeWork() -> String? {
-        if openCursors == Self.cursorLimit,
-           let path = work.last, active[path]?.cursor == nil,
+    private func takeBatch() -> [Folder] {
+        var folders: [Folder] = []
+        var reservedCursors = 0
+        while folders.count < workerLimit {
+            let hasCursorRoom = openCursors + reservedCursors < Self.cursorLimit
+            guard let path = takeWork(hasCursorRoom: hasCursorRoom) else { break }
+            guard let folder = active[path] else { continue }
+            if folder.cursor == nil && !hasCursorRoom {
+                // An in-flight cursor may close after this batch. Only report a
+                // limit failure when the batch cannot make room for more work.
+                if folders.isEmpty {
+                    markListingUnavailable(folder)
+                } else {
+                    work.append(path)
+                }
+                break
+            }
+            let listsFirst = path == rootPath || (path == focusPath && !publishedWatchedRows.contains(path))
+            if listsFirst && !folders.isEmpty {
+                work.append(path)
+                break
+            }
+            if folder.cursor == nil { reservedCursors += 1 }
+            folders.append(folder)
+            if listsFirst { break }
+        }
+        return folders
+    }
+
+    private func takeWork(hasCursorRoom: Bool) -> String? {
+        if !hasCursorRoom,
            let index = work.lastIndex(where: {
                guard let folder = active[$0] else { return false }
                return folder.cursor != nil && folder.pendingChildren.count < Self.visibleRowLimit
@@ -309,9 +409,14 @@ actor ProgressiveUsageScan {
         }
     }
 
-    private func markListingFailure(_ folder: Folder) {
-        metrics.failures += 1
-        folder.hasFailure = true
+    private func markListingUnavailable(_ folder: Folder, cloudExcluded: Bool = false) {
+        if cloudExcluded {
+            metrics.skippedCloudDirectories += 1
+            folder.hasExcludedContent = true
+        } else {
+            metrics.failures += 1
+            folder.hasFailure = true
+        }
         folder.listingFinished = true
         closeCursor(folder)
         finishReadyFolders(startingAt: folder)
@@ -336,7 +441,7 @@ actor ProgressiveUsageScan {
 
             if let parent {
                 parent.pendingChildren.remove(path)
-                if showPackageContents || !parent.entry.isPackage || parent.entry.path == rootPath {
+                if parent.entry.canInspect || parent.entry.path == rootPath {
                     parent.ranking.add(result)
                 }
                 parent.hasFailure = parent.hasFailure || result.coverage == .incomplete
@@ -415,8 +520,15 @@ actor ProgressiveUsageScan {
         if path == rootPath || watched.contains(path) { dirty.insert(path) }
     }
 
+    private func needsFirstRows(for folder: Folder) -> Bool {
+        guard folder.entryCount > 0 || folder.listingFinished else { return false }
+        let path = folder.entry.path
+        if path == rootPath { return firstRowsAt == nil }
+        return watched.contains(path) && !publishedWatchedRows.contains(path)
+    }
+
     private func publish(
-        _ onUpdate: @escaping @MainActor @Sendable (UsageScanUpdate) -> Void,
+        _ onUpdate: @escaping @MainActor @Sendable (UsageScanUpdate) async -> Void,
         at now: TimeInterval, finished: Bool
     ) async {
         lastPublishedAt = now
@@ -425,6 +537,10 @@ actor ProgressiveUsageScan {
             return path == rootPath ? completedRoot : cached[path]
         }
         dirty.removeAll(keepingCapacity: true)
+        for folder in updates where !folder.children.isEmpty || folder.isEnumerated {
+            let path = folder.folder.entry.path
+            if watched.contains(path) { publishedWatchedRows.insert(path) }
+        }
         if let root = updates.first(where: { $0.folder.entry.path == rootPath }) {
             if firstRowsAt == nil && (!root.children.isEmpty || root.isEnumerated) { firstRowsAt = now }
             if firstSizedChildAt == nil && root.children.contains(where: {
@@ -436,6 +552,8 @@ actor ProgressiveUsageScan {
 
     private func makeUpdate(folders: [UsageFolderSnapshot], at now: TimeInterval, finished: Bool) -> UsageScanUpdate {
         let diagnostics = diagnosticsEnabled ? UsageScanDiagnostics(
+            workerLimit: workerLimit,
+            peakBatchSize: peakBatchSize,
             elapsedSeconds: max(0, now - startedAt),
             timeToFirstRows: firstRowsAt.map { max(0, $0 - startedAt) },
             entriesVisited: metrics.entries,
@@ -443,6 +561,7 @@ actor ProgressiveUsageScan {
             metadataFailures: metrics.failures,
             skippedVolumeEntries: metrics.skippedVolumeEntries,
             skippedScopeEntries: metrics.skippedScopeEntries,
+            skippedCloudDirectories: metrics.skippedCloudDirectories,
             revisitedDirectories: 0,
             largestFolderBytes: completedRoot?.folder.bytes ?? active[rootPath]?.bytes ?? 0,
             timeToFirstSizedChild: firstSizedChildAt.map { max(0, $0 - startedAt) },

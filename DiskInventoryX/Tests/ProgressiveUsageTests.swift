@@ -48,6 +48,122 @@ final class ProgressiveUsageTests: XCTestCase {
                        fileDate.timeIntervalSince1970, accuracy: 1)
     }
 
+    func testRecommendedWorkerLimitAccountsForCoreAndMemoryLimits() {
+        XCTAssertEqual(ProgressiveUsageScan.recommendedWorkerLimit(activeProcessorCount: 2, physicalMemory: 64 << 30), 1)
+        XCTAssertEqual(ProgressiveUsageScan.recommendedWorkerLimit(activeProcessorCount: 6, physicalMemory: 8 << 30), 2)
+        XCTAssertEqual(ProgressiveUsageScan.recommendedWorkerLimit(activeProcessorCount: 6, physicalMemory: 64 << 30), 2)
+        XCTAssertEqual(ProgressiveUsageScan.recommendedWorkerLimit(activeProcessorCount: 18, physicalMemory: 8 << 30), 2)
+        XCTAssertEqual(ProgressiveUsageScan.recommendedWorkerLimit(activeProcessorCount: 18, physicalMemory: 16 << 30), 4)
+    }
+
+    func testParallelScanMatchesSerialAccountingAndRows() async throws {
+        for branchIndex in 0..<8 {
+            let branch = temporaryDirectory.appendingPathComponent("branch-\(branchIndex)", isDirectory: true)
+            for folderIndex in 0..<4 {
+                let folder = branch.appendingPathComponent("folder-\(folderIndex)", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for fileIndex in 0..<(folderIndex == 0 ? 140 : 12) {
+                    let size = branchIndex * 100 + folderIndex * 10 + fileIndex + 1
+                    try Data(repeating: UInt8(size % 251), count: size)
+                        .write(to: folder.appendingPathComponent("file-\(fileIndex)"))
+                }
+            }
+        }
+
+        func scan(workerLimit: Int) async throws -> (UsageFolderSnapshot, UsageScanDiagnostics) {
+            let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                               showPackageContents: false, diagnosticsEnabled: true,
+                                               workerLimit: workerLimit)
+            var finalUpdate: UsageScanUpdate?
+            try await scanner.run { update in
+                if update.isFinished { finalUpdate = update }
+            }
+            let update = try XCTUnwrap(finalUpdate)
+            let root = try XCTUnwrap(update.folders.first { $0.url == temporaryDirectory })
+            return (root, try XCTUnwrap(update.diagnostics))
+        }
+
+        let serial = try await scan(workerLimit: 1)
+        XCTAssertEqual(serial.1.peakBatchSize, 1)
+        for limit in [2, 4] {
+            let parallel = try await scan(workerLimit: limit)
+            XCTAssertEqual(parallel.1.workerLimit, limit)
+            XCTAssertEqual(parallel.1.peakBatchSize, limit)
+            XCTAssertEqual(parallel.1.entriesVisited, serial.1.entriesVisited)
+            XCTAssertEqual(parallel.1.metadataFailures, 0)
+            XCTAssertEqual(parallel.0.folder.coverage, .complete)
+            XCTAssertEqual(parallel.0.folder.bytes, serial.0.folder.bytes)
+            XCTAssertEqual(parallel.0.children.map(\.entry.path), serial.0.children.map(\.entry.path))
+            XCTAssertEqual(parallel.0.children.map(\.bytes), serial.0.children.map(\.bytes))
+            XCTAssertEqual(parallel.0.children.map(\.coverage), serial.0.children.map(\.coverage))
+        }
+    }
+
+    func testPrioritizedFolderPublishesRowsBeforeScanFinishes() async throws {
+        let target = try makePrioritizationFixture()
+        let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                           showPackageContents: false, diagnosticsEnabled: false,
+                                           workerLimit: 4)
+        var requested = false
+        var publishedBeforeFinish = false
+        try await scanner.run { update in
+            if !requested, update.folders.contains(where: { snapshot in
+                snapshot.children.contains(where: { $0.entry.url == target })
+            }) {
+                requested = true
+                let accepted = await scanner.prioritize(target)
+                XCTAssertTrue(accepted)
+            }
+            if !update.isFinished, update.folders.contains(where: { snapshot in
+                snapshot.url == target && snapshot.children.contains(where: { $0.entry.name == "payload" })
+            }) {
+                publishedBeforeFinish = true
+            }
+        }
+        XCTAssertTrue(requested)
+        XCTAssertTrue(publishedBeforeFinish)
+    }
+
+    func testCancellingAfterParallelWorkSuppressesTheFinalUpdate() async throws {
+        let target = try makePrioritizationFixture()
+        let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                           showPackageContents: false, diagnosticsEnabled: true,
+                                           workerLimit: 4)
+        var watchedTarget = false
+        var requestedCancellation = false
+        var publishedFinalUpdate = false
+        do {
+            try await scanner.run { update in
+                if update.isFinished { publishedFinalUpdate = true }
+                if update.diagnostics?.peakBatchSize == 4 {
+                    requestedCancellation = true
+                    await scanner.cancel()
+                } else if !watchedTarget {
+                    watchedTarget = await scanner.prioritize(target)
+                } else if update.folders.contains(where: { $0.url == target && $0.isEnumerated }) {
+                    // The target is cached. Requesting it again prompts another
+                    // progress update after the queued siblings are read in parallel.
+                    _ = await scanner.prioritize(target)
+                }
+            }
+            XCTFail("Expected scan to throw after cancellation")
+        } catch is CancellationError {
+            XCTAssertTrue(requestedCancellation)
+            XCTAssertFalse(publishedFinalUpdate)
+        }
+    }
+
+    private func makePrioritizationFixture() throws -> URL {
+        let target = temporaryDirectory.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data([1]).write(to: target.appendingPathComponent("payload"))
+        for index in 0..<8 {
+            let sibling = temporaryDirectory.appendingPathComponent("sibling-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+        }
+        return target
+    }
+
     func testPublishesUsefulRowsBeforeScanCompletesAndReportsExactLogicalTotals() async throws {
         let rootURL = temporaryDirectory!
         let project = temporaryDirectory.appendingPathComponent(".build", isDirectory: true)
