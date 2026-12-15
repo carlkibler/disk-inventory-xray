@@ -24,6 +24,10 @@ struct UsageScanRow: Sendable {
     let entry: UsageEntry
     let bytes: UInt64
     let coverage: UsageCoverage
+
+    func subtracting(_ amount: UInt64) -> UsageScanRow {
+        UsageScanRow(entry: entry, bytes: bytes - min(bytes, amount), coverage: coverage)
+    }
 }
 
 struct UsageFolderSnapshot: Sendable {
@@ -113,6 +117,7 @@ actor ProgressiveUsageScan {
     private var openCursors = 0
     private var running = false
     private var cancelled = false
+    private var excludedPaths: Set<String> = []
 
     private var metrics = UsageWalkMetrics()
     private var startedAt: TimeInterval = 0
@@ -176,6 +181,83 @@ actor ProgressiveUsageScan {
         cancelled = true
     }
 
+    /// Removes successfully trashed subtrees from this scan. Fallback rows cover
+    /// folders whose traversal state was already evicted when trash completed.
+    func excludeTrashedSubtrees(_ rows: [UsageScanRow]) {
+        let ordered = rows.sorted { $0.entry.path.count < $1.entry.path.count }
+        var excludedRoots: [String] = []
+        for row in ordered where !excludedRoots.contains(where: { Self.isWithin(row.entry.path, folder: $0) }) {
+            let path = row.entry.path
+            excludedRoots.append(path)
+            // A focused inspection may itself be inside the moved subtree.
+            if Self.isWithin(rootPath, folder: path) {
+                cancelled = true
+                cached.removeAll()
+                completedRoot = nil
+                return
+            }
+            guard Self.isWithin(path, folder: rootPath), excludedPaths.insert(path).inserted else { continue }
+            let parentPath = row.entry.url.deletingLastPathComponent().path
+            let parent = active[parentPath]
+            let rankedBytes = parent?.ranking.remove(path: path)
+            let accounted = active[path]?.bytes ?? rankedBytes ?? cached[path]?.folder.bytes ?? row.bytes
+            if let parent {
+                parent.pendingChildren.remove(path)
+                parent.entryCount = max(0, parent.entryCount - 1)
+            }
+
+            // A finished child lives in its parent's ranking, an unfinished one
+            // contributes through its active state. Walk through cache gaps too.
+            var child = path
+            while child != rootPath {
+                let ancestor = (child as NSString).deletingLastPathComponent
+                if let folder = active[ancestor] {
+                    folder.bytes = Self.subtract(folder.bytes, accounted)
+                    if child != path { folder.ranking.subtract(bytes: accounted, at: child) }
+                }
+                if let snapshot = cached[ancestor] {
+                    cached[ancestor] = Self.removing(path: path, from: snapshot, bytes: accounted)
+                }
+                if let pinned = pinnedRows[ancestor] {
+                    pinnedRows[ancestor] = pinned.subtracting(accounted)
+                }
+                markWatchedDirty(ancestor)
+                child = ancestor
+            }
+            if let completedRoot {
+                self.completedRoot = Self.removing(path: path, from: completedRoot, bytes: accounted)
+            }
+            smallestCachedFolder = nil
+            if row.entry.isDirectory {
+                func removed(_ candidate: String) -> Bool { Self.isWithin(candidate, folder: path) }
+                for descendant in active.keys.filter(removed) {
+                    if let folder = active.removeValue(forKey: descendant) { closeCursor(folder) }
+                }
+                work.removeAll(where: removed)
+                for key in cached.keys.filter(removed) { cached.removeValue(forKey: key) }
+                watched = watched.filter { !removed($0) }
+                if let pinnedPath, removed(pinnedPath) {
+                    self.pinnedPath = nil
+                    focusPath = nil
+                    pinnedRows.removeAll()
+                }
+            }
+            if let parent { finishReadyFolders(startingAt: parent) }
+        }
+    }
+
+    /// Returns a fresh root and watched-folder publication after callers suspend
+    /// ordinary scan callbacks during a tree mutation such as moving items to Trash.
+    func currentUpdate(finished: Bool) -> UsageScanUpdate {
+        var paths = watched
+        paths.insert(rootPath)
+        let snapshots = paths.compactMap { path in
+            active[path].map(snapshot(for:)) ?? (path == rootPath ? completedRoot : cached[path])
+        }
+        dirty.subtract(paths)
+        return makeUpdate(folders: snapshots, at: ProcessInfo.processInfo.systemUptime, finished: finished)
+    }
+
     func run(onUpdate: @escaping @MainActor @Sendable (UsageScanUpdate) async -> Void) async throws {
         guard !running, completedRoot == nil else { throw UsageScanError.alreadyRunning }
         running = true
@@ -206,6 +288,7 @@ actor ProgressiveUsageScan {
             peakBatchSize = max(peakBatchSize, requests.count)
             var hasFirstRows = false
             for (folder, read) in zip(folders, reads) {
+                guard active[folder.entry.path] === folder else { continue }
                 switch read {
                 case .success(let read):
                     if folder.cursor == nil {
@@ -317,7 +400,7 @@ actor ProgressiveUsageScan {
 
         var bytes = chunk.hiddenFileBytes
         var children: [UsageEntry] = []
-        for entry in chunk.entries {
+        for entry in chunk.entries where !excludedPaths.contains(entry.path) {
             folder.entryCount += 1
             if entry.canMeasure {
                 let child = Folder(entry: entry, parentPath: folder.entry.path)
@@ -601,6 +684,28 @@ actor ProgressiveUsageScan {
         return overflow ? .max : sum
     }
 
+    private static func subtract(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 { lhs >= rhs ? lhs - rhs : 0 }
+
+    private static func removing(path: String, from snapshot: UsageFolderSnapshot, bytes: UInt64) -> UsageFolderSnapshot {
+        let folderPath = snapshot.url.standardizedFileURL.path
+        guard isWithin(path, folder: folderPath) else { return snapshot }
+        var foundVisibleAncestor = false
+        let children = snapshot.children.compactMap { child -> UsageScanRow? in
+            guard isWithin(path, folder: child.entry.path) else { return child }
+            foundVisibleAncestor = true
+            return child.entry.path == path ? nil : child.subtracting(bytes)
+        }
+        let isDirectChild = URL(fileURLWithPath: path).deletingLastPathComponent().path == folderPath
+        return UsageFolderSnapshot(
+            url: snapshot.url,
+            folder: snapshot.folder.subtracting(bytes),
+            children: children.sorted(by: TopRows.isBetter),
+            omittedCount: max(0, snapshot.omittedCount - (isDirectChild && !foundVisibleAncestor ? 1 : 0)),
+            omittedBytes: subtract(snapshot.omittedBytes, foundVisibleAncestor ? 0 : bytes),
+            isEnumerated: snapshot.isEnumerated
+        )
+    }
+
     private final class Folder {
         let entry: UsageEntry
         let parentPath: String?
@@ -628,6 +733,20 @@ actor ProgressiveUsageScan {
         var sortedRows: [UsageScanRow] { heap.sorted(by: Self.isBetter) }
 
         func row(at path: String) -> UsageScanRow? { heap.first { $0.entry.path == path } }
+
+        mutating func remove(path: String) -> UInt64? {
+            guard let row = heap.first(where: { $0.entry.path == path }) else { return nil }
+            let retained = heap.filter { $0.entry.path != path }
+            heap.removeAll(keepingCapacity: true)
+            for item in retained { add(item) }
+            return row.bytes
+        }
+
+        mutating func subtract(bytes: UInt64, at path: String) {
+            guard let row = row(at: path) else { return }
+            _ = remove(path: path)
+            add(row.subtracting(bytes))
+        }
 
         mutating func add(_ row: UsageScanRow) {
             if heap.count < ProgressiveUsageScan.visibleRowLimit {

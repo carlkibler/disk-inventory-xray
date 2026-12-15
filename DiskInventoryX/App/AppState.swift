@@ -24,7 +24,15 @@ class AppState: ObservableObject {
     @Published var scanProgress: ScanProgress?
     @Published var isInspecting = false
     @Published var scanDiagnosticReport: String?
-    @Published private var isMovingItemsToTrash = false
+    @Published private var trashTask: Task<Void, Never>?
+    private var isMovingItemsToTrash: Bool { trashTask != nil }
+    private let trashItem: @Sendable (URL) throws -> Void
+
+    init(trashItem: @escaping @Sendable (URL) throws -> Void = {
+        try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+    }) {
+        self.trashItem = trashItem
+    }
     /// Bumped whenever the tree changes in place (sizes resolved, items trashed) so views
     /// that cache layout or rows know to rebuild.
     @Published var treeGeneration = 0
@@ -69,7 +77,7 @@ class AppState: ObservableObject {
     }
 
     var canMoveItemsToTrash: Bool {
-        !isScanning && !isInspecting && !isMovingItemsToTrash
+        !isMovingItemsToTrash && pendingTrashNodes.isEmpty
     }
 
     // MARK: - Actions
@@ -115,6 +123,8 @@ class AppState: ObservableObject {
         selectedNodes = []
         kindStatistics = []
         scannedVolumeURL = url
+        updateVolumeFreeSpace()
+        pendingTrashNodes = []
         scanUsesAllocatedSize = showPhysicalSize
         scanShowsPackageContents = showPackageContents
 
@@ -133,6 +143,8 @@ class AppState: ObservableObject {
         do {
             try await newScanner.run { [weak self] update in
                 guard let self, self.activeScanToken == token else { return }
+                let update = await self.afterTrash(update, from: newScanner)
+                guard self.activeScanToken == token else { return }
                 self.apply(update)
                 self.unreadableItemCount = update.unreadableItems
                 self.scanProgress = ScanProgress(
@@ -153,6 +165,17 @@ class AppState: ObservableObject {
         calculateStatistics(for: rootNode)
         treeGeneration += 1
         startRequestedInspection()
+    }
+
+    // A publication can already be queued when Finder moves an item. Hold the
+    // producer at its callback and replace that snapshot after accounting settles.
+    private func afterTrash(_ update: UsageScanUpdate, from source: ProgressiveUsageScan) async -> UsageScanUpdate {
+        var latest = update
+        while let task = trashTask {
+            await task.value
+            latest = await source.currentUpdate(finished: update.isFinished)
+        }
+        return latest
     }
 
     func stopScan() {
@@ -204,7 +227,7 @@ class AppState: ObservableObject {
     }
 
     private func startRequestedInspection() {
-        guard inspectionTask == nil, let url = requestedInspection else { return }
+        guard !isMovingItemsToTrash, inspectionTask == nil, let url = requestedInspection else { return }
         requestedInspection = nil
         guard let node = nodesByPath[url.path], !node.hasLoadedContents || node.wasMeasurementStopped else { return }
         isInspecting = true
@@ -257,6 +280,8 @@ class AppState: ObservableObject {
         let previousReport = scanDiagnosticReport
         try await scoped.run { [weak self] update in
             guard let self, self.activeScanToken == token else { return }
+            let update = await self.afterTrash(update, from: scoped)
+            guard self.activeScanToken == token, self.nodesByPath[node.url.path] === node else { return }
             let previousSize = node.size
             let previousPending = node.isSizePending
             self.apply(update, includeReport: previousReport == nil)
@@ -474,14 +499,14 @@ class AppState: ObservableObject {
     func requestMoveToTrash(_ nodes: [FileNode]) {
         guard canMoveItemsToTrash else { return }
         let candidates = nodes
-            .filter { !$0.isSpecialItem && nodesByPath[$0.url.path] === $0 }
+            .filter { $0 !== rootNode && !$0.isSpecialItem && nodesByPath[$0.url.path] === $0 }
             .sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
         var nodes: [FileNode] = []
         for candidate in candidates {
             let path = candidate.url.standardizedFileURL.path
             if !nodes.contains(where: {
                 let parentPath = $0.url.standardizedFileURL.path
-                return path.hasPrefix(parentPath + "/")
+                return path == parentPath || path.hasPrefix(parentPath + "/")
             }) {
                 nodes.append(candidate)
             }
@@ -516,9 +541,8 @@ class AppState: ObservableObject {
         let nextSelection = nextSelection(afterDeleting: Set(nodes))
         let entries = nodes.compactMap(\.measuredEntry)
         guard entries.count == nodes.count else { return }
-        isMovingItemsToTrash = true
-
-        Task {
+        let trashItem = self.trashItem
+        trashTask = Task {
             let result = await Task.detached(priority: .utility) { () -> (moved: Int, error: String?) in
                 var moved = 0
                 for entry in entries {
@@ -526,7 +550,7 @@ class AppState: ObservableObject {
                         return (moved, "“\(entry.name)” changed since it was scanned. Refresh the scan before moving it to the Trash.")
                     }
                     do {
-                        try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
+                        try trashItem(entry.url)
                         moved += 1
                     } catch {
                         return (moved, error.localizedDescription)
@@ -535,9 +559,23 @@ class AppState: ObservableObject {
                 return (moved, nil)
             }.value
             if result.moved > 0 {
-                // Retained breakdowns stay usable: the only ones naming a moved item belong
-                // to its ancestors, whose rows are already loaded and are adjusted here.
-                for node in nodes.prefix(result.moved) {
+                let moved = nodes.prefix(result.moved)
+                let rows = zip(moved, entries).map { node, entry in
+                    UsageScanRow(entry: entry, bytes: node.size, coverage: .complete)
+                }
+                for source in [scanner, inspectionScanner, latestScopedScan].compactMap({ $0 }) {
+                    await source.excludeTrashedSubtrees(rows)
+                }
+                for node in moved {
+                    // A focused scan may have finished before the main scan.
+                    // Its deferred contribution must also reflect this deletion.
+                    var ancestor = node.parent
+                    while let folder = ancestor {
+                        if let row = deferredMeasurements[folder] {
+                            deferredMeasurements[folder] = row.subtracting(node.size)
+                        }
+                        ancestor = folder.parent
+                    }
                     let parent = node.parent
                     parent?.children.removeAll { $0 === node }
                     replaceContribution(from: parent, old: node.size, new: 0)
@@ -547,13 +585,14 @@ class AppState: ObservableObject {
                     zoomToRoot()
                 }
                 zoomStack.removeAll { nodesByPath[$0.url.path] !== $0 }
-                selectedNode = nextSelection
-                selectedNodes = nextSelection.map { [$0] } ?? []
+                selectedNode = nextSelection.flatMap { nodesByPath[$0.url.path] === $0 ? $0 : nil }
+                selectedNodes = selectedNode.map { [$0] } ?? []
                 calculateStatistics(for: rootNode)
                 updateVolumeFreeSpace()
                 treeGeneration += 1
             }
-            isMovingItemsToTrash = false
+            trashTask = nil
+            startRequestedInspection()
             if let error = result.error {
                 errorMessage = error
             }
@@ -680,7 +719,7 @@ class AppState: ObservableObject {
     private func updateVolumeFreeSpace() {
         volumeFreeSpace = nil
         guard let url = scannedVolumeURL,
-              let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .isVolumeKey]),
+              let values = try? URL(fileURLWithPath: url.path, isDirectory: true).resourceValues(forKeys: [.volumeAvailableCapacityKey, .isVolumeKey]),
               values.isVolume == true || url.path == "/" || url.deletingLastPathComponent().path == "/Volumes",
               let available = values.volumeAvailableCapacity else { return }
         volumeFreeSpace = UInt64(available)

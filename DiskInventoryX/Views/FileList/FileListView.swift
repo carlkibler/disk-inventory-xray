@@ -271,6 +271,7 @@ struct FileOutlineView: NSViewRepresentable {
             if !rootChanged && !sortChanged {
                 let now = ProcessInfo.processInfo.systemUptime
                 let mayReorder = !appState.isScanning || now - lastRowRebuild >= 1
+                    || sortedChildren.values.contains { shown in shown.rows.contains { $0.parent == nil } }
                 let rowsChanged = mayReorder && sortedChildren.values.contains { shown in
                     !sorted(shown.folder.children).elementsEqual(shown.rows, by: ===)
                 }
@@ -413,7 +414,8 @@ struct FileOutlineView: NSViewRepresentable {
             }
             if appState.canMoveItemsToTrash {
                 menu.addItem(.separator())
-                add("Move to Trash", #selector(moveClickedToTrash))
+                add("Move to Trash", #selector(moveClickedToTrash(_:)))
+                menu.items.last?.representedObject = node
             }
         }
 
@@ -429,8 +431,8 @@ struct FileOutlineView: NSViewRepresentable {
             if let node = clickedNode { FileNodeActions.openInTerminal(node.url) }
         }
 
-        @objc private func moveClickedToTrash() {
-            guard let node = clickedNode else { return }
+        @objc private func moveClickedToTrash(_ sender: NSMenuItem) {
+            guard let node = sender.representedObject as? FileNode else { return }
             MainActor.assumeIsolated { appState.moveToTrash(node) }
         }
 

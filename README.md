@@ -17,6 +17,11 @@ After a scan, the app keeps the breakdowns of the 2,048 largest folders, so open
 one of them does not read the disk again. A smaller folder is read when it is opened.
 Click a column header to sort by name, kind, modification date, or size.
 
+Use Command-Delete or choose Move to Trash while scanning, even inside a folder
+that is still being measured. The app subtracts the bytes measured so far from
+each enclosing folder and keeps scanning the rest. Free Space reflects what
+macOS reports. Moving files to Trash usually frees space only once you empty it.
+
 The scanner reads each directory's entries and metadata together with
 `getattrlistbulk`, in bounded chunks, and can read separate directories in parallel.
 That avoids a system call and a kernel vnode per file. It uses up to two readers on Macs with 8 GiB of RAM or

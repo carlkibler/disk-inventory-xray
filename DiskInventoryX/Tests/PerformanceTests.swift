@@ -3,6 +3,7 @@
 //  DiskInventoryXTests
 //
 
+import Combine
 import Darwin
 import XCTest
 @testable import DiskInventoryX
@@ -21,6 +22,31 @@ final class ProgressiveUsageContractTests: XCTestCase {
         if let temporaryDirectory {
             try? FileManager.default.removeItem(at: temporaryDirectory)
         }
+    }
+
+    func testTrashDuringScanDoesNotRestoreQueuedResults() async throws {
+        let root = temporaryDirectory.appendingPathComponent("scan", isDirectory: true)
+        let destination = temporaryDirectory.appendingPathComponent("moved")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try Data(repeating: 1, count: 80_000).write(to: root.appendingPathComponent("remove"))
+        try Data(repeating: 2, count: 16_000).write(to: root.appendingPathComponent("keep"))
+        let state = AppState { try FileManager.default.moveItem(at: $0, to: destination) }
+        var requested = false
+        let observation = state.$treeGeneration.sink { _ in
+            guard !requested, state.isScanning,
+                  let target = state.rootNode?.children.first(where: { $0.name == "remove" }) else { return }
+            requested = true
+            state.moveToTrash(target)
+        }
+        await state.scan(url: root)
+        observation.cancel()
+        XCTAssertTrue(requested)
+        XCTAssertNil(state.errorMessage)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        let result = try XCTUnwrap(state.rootNode)
+        XCTAssertEqual(result.children.map(\.name), ["keep"])
+        XCTAssertEqual(result.size, result.children.first?.size)
+        XCTAssertEqual(state.kindStatistics.reduce(0) { $0 + $1.totalSize }, result.size)
     }
 
     func testHiddenFilesAreIncludedInRowsAndSizes() async throws {

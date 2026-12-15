@@ -153,6 +153,91 @@ final class ProgressiveUsageTests: XCTestCase {
         }
     }
 
+    func testExcludingTrashedSubtreeWhileItsContentsAreBeingMeasured() async throws {
+        let trashed = temporaryDirectory.appendingPathComponent(".Trash", isDirectory: true)
+        let nested = trashed.appendingPathComponent("large", isDirectory: true)
+        let kept = temporaryDirectory.appendingPathComponent("kept")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 7_000).write(to: kept)
+        // More than one directory chunk keeps the trashed subtree active long
+        // enough for the callback to exclude its live row mid-scan.
+        for index in 0..<300 {
+            try Data(repeating: UInt8(index % 251), count: 128)
+                .write(to: nested.appendingPathComponent("payload-\(index)"))
+        }
+
+        let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                           showPackageContents: false, diagnosticsEnabled: false,
+                                           workerLimit: 1)
+        var excludedMidScan = false
+        var finalRoot: UsageFolderSnapshot?
+        var trashRow: UsageScanRow?
+        var prioritizedTrash = false
+        var prioritizedNested = false
+        try await scanner.run { update in
+            if update.isFinished {
+                finalRoot = update.folders.first { $0.url == self.temporaryDirectory }
+            }
+            if trashRow == nil,
+               let snapshot = update.folders.first(where: { $0.url == self.temporaryDirectory }) {
+                trashRow = snapshot.children.first { $0.entry.url == trashed }
+            }
+            if !prioritizedTrash, trashRow != nil {
+                prioritizedTrash = await scanner.prioritize(trashed)
+            }
+            if !prioritizedNested,
+               update.folders.contains(where: { $0.url == trashed && $0.children.contains { $0.entry.url == nested } }) {
+                prioritizedNested = await scanner.prioritize(nested)
+            }
+            guard !excludedMidScan,
+                  let trashRow,
+                  update.folders.contains(where: { $0.url == nested && !$0.children.isEmpty }) else { return }
+            excludedMidScan = true
+            await scanner.excludeTrashedSubtrees([trashRow])
+        }
+
+        XCTAssertTrue(excludedMidScan, "The .Trash row should be excluded while it is still being measured")
+        XCTAssertTrue(prioritizedTrash)
+        XCTAssertTrue(prioritizedNested)
+        let root = try XCTUnwrap(finalRoot)
+        XCTAssertEqual(root.folder.bytes, 7_000)
+        XCTAssertEqual(root.children.first(where: { $0.entry.url == kept })?.bytes, 7_000)
+        XCTAssertFalse(root.children.contains { $0.entry.url == trashed })
+    }
+
+    func testExcludingSubtreePreservesCachedCompletedSiblingAndItsTotals() async throws {
+        let completed = temporaryDirectory.appendingPathComponent("completed", isDirectory: true)
+        let payload = completed.appendingPathComponent("payload")
+        let trashed = temporaryDirectory.appendingPathComponent(".Trash", isDirectory: true)
+        let nested = trashed.appendingPathComponent("large", isDirectory: true)
+        try FileManager.default.createDirectory(at: completed, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 2, count: 4_000).write(to: payload)
+        try Data(repeating: 1, count: 38_400).write(to: nested.appendingPathComponent("payload"))
+
+        let scanner = ProgressiveUsageScan(url: temporaryDirectory, usePhysicalSize: false,
+                                           showPackageContents: false, diagnosticsEnabled: false,
+                                           workerLimit: 1)
+        try await scanner.run { _ in }
+        var payloadRow: UsageScanRow?
+        try await scanner.inspect(nested) { payloadRow = $0.folders.first?.children.first }
+        let removed = try XCTUnwrap(payloadRow)
+        await scanner.excludeTrashedSubtrees([removed])
+        for folder in [nested, trashed, temporaryDirectory!] {
+            var adjusted: UsageFolderSnapshot?
+            try await scanner.inspect(folder) { adjusted = $0.folders.first }
+            let snapshot = try XCTUnwrap(adjusted)
+            XCTAssertEqual(snapshot.folder.bytes, folder == temporaryDirectory ? 4_000 : 0)
+            XCTAssertEqual(snapshot.children.reduce(UInt64.zero) { $0 + $1.bytes }, snapshot.folder.bytes)
+            XCTAssertFalse(snapshot.children.contains { $0.entry.path == removed.entry.path })
+        }
+
+        var cachedSibling: UsageFolderSnapshot?
+        try await scanner.inspect(completed) { update in cachedSibling = update.folders.first }
+        XCTAssertEqual(try XCTUnwrap(cachedSibling).folder.bytes, 4_000)
+        XCTAssertEqual(cachedSibling?.children.first?.entry.url, payload)
+    }
+
     private func makePrioritizationFixture() throws -> URL {
         let target = temporaryDirectory.appendingPathComponent("target", isDirectory: true)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
@@ -397,6 +482,14 @@ final class ProgressiveUsageTests: XCTestCase {
         XCTAssertEqual(root.omittedCount, 1)
         XCTAssertEqual(root.omittedBytes, 1)
         XCTAssertEqual(root.children.reduce(UInt64.zero) { $0 + $1.bytes } + root.omittedBytes, root.folder.bytes)
+
+        let removed = try XCTUnwrap(root.children.first { $0.entry.url == lateLargeFile })
+        await scanner.excludeTrashedSubtrees([removed])
+        let adjusted = await scanner.currentUpdate(finished: true)
+        let remaining = try XCTUnwrap(adjusted.folders.first)
+        XCTAssertEqual(remaining.omittedCount, 1)
+        XCTAssertEqual(remaining.omittedBytes, 1)
+        XCTAssertEqual(remaining.folder.bytes, 1_048_576 + 499)
     }
 
     func testCancellationStopsProgressiveScan() async throws {
